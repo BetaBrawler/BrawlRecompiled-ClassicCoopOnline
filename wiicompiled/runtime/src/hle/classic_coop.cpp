@@ -1,7 +1,14 @@
 // Classic Mode 2-player co-op (vanilla RSBE01 rev 1), the partner in slot 2 on every stage but Break the
 // Targets, including team stages and Stage 11 with five fighters on screen and the final boss.
 //
+// Choosing the partner (character select screen, sora_menu_sel_char): Classic Mode's screen gets a second panel. With a
+// controller on port 2 it is player 2's; without one it is a CPU panel like Training's, which player 1 sets up. What
+// is chosen there goes before classic_coop.ini, which still gives the first default and switches the feature off.
+//
 // The translated original of every hooked function always runs as well:
+//   The screen's controller setup (0x806850F8): asks for two panels and finds the second controller.
+//   The screen's panel creation (0x80685684): makes the second panel a CPU one when there is no second controller.
+//   The screen's save on leaving (0x806846E0): reads what was chosen on the second panel.
 //   sqSingleSimple's stage fighter setup (sora_scene 0x806E0BC8): writes the partner into the match's player slots
 //     (classic_coop_rules.h). Settings: classic_coop.ini next to the executable, read again for every stage.
 //   sqSingleSimple's Continue (sora_scene 0x806E13F4): puts the partner back on a team stage.
@@ -13,6 +20,8 @@
 //   The player loader update (sora_melee 0x80946004): lets player 4's loader start in the boss scene.
 //   aiInput::update (sora_melee 0x808FE2F8): a CPU partner's controls against the hands.
 //   IfPlayer's setup (main.dol 0x800E08A0): the damage panel colors.
+//   The boss stage's rebirth operator (sora_melee 0x80950184): the partner's KOs don't use up player 1's reserve of
+//     lives, so only player 1 running out ends the fight.
 //   ftSlotManager's createSlot (sora_melee 0x8082C050): gives the fighter without memory of its own an extra heap.
 //   Kirby's copy pool assignment and loading (sora_melee 0x808299AC, 0x8082A0AC): a fourth pool, at the top of the
 //     extra memory, for a Kirby with four other players.
@@ -51,6 +60,11 @@ extern "C" void func_8082C050(CpuContext* ctx);  // ftSlotManager::createSlot(ki
 extern "C" void func_800AF8D0(CpuContext* ctx);  // number of colors of (muSelchkind)
 extern "C" void func_800AF708(CpuContext* ctx);  // gmCharacterKind -> muSelchkind
 extern "C" void func_800AF93C(CpuContext* ctx);  // color file number of (muSelchkind, color)
+extern "C" void func_806850F8(CpuContext* ctx);  // character select: which controller each panel has, translated
+extern "C" void func_80685684(CpuContext* ctx);  // character select: creates a panel (task, index, ...), translated
+extern "C" void func_806846E0(CpuContext* ctx);  // character select: saves the panels' choices (task), translated
+extern "C" void func_8002AE48(CpuContext* ctx);  // gfPadSystem::getSysPadStatus(this, port, status)
+extern "C" void func_80950184(CpuContext* ctx);  // the boss stage's rebirth operator update(this), translated
 extern "C" void func_800259A4(CpuContext* ctx);  // gfMemoryPool::create(memory, size, name)
 extern "C" void func_800262FC(CpuContext* ctx);  // sets up a pool's allocator (pool, heap type, 0)
 extern "C" void func_80024458(CpuContext* ctx);  // registers (heap type, pool) with gfHeapManager
@@ -60,6 +74,20 @@ namespace ClassicCoop {
 constexpr uint32_t kGameGlobalPointer = 0x805A00E0u;
 constexpr uint32_t kGlobalModeMelee = 0x08u;
 constexpr uint32_t kGlobalCorps = 0x3Cu;
+constexpr uint32_t kGlobalSelChar = 0x10u;
+constexpr uint32_t kGlobalAdventure = 0x30u;
+// The boss stage runs the adventure mode's rules: P1's spare lives are a reserve (lives - 1), and one rebirth operator
+// per player takes one from it for every KO'd fighter it brings back.
+constexpr uint32_t kAdventureReserve = 0x5FAu;  // s8
+constexpr uint32_t kRebirthState = 0x40u;       // 1: KO'd, 2: waiting, 3: coming back
+constexpr uint32_t kRebirthPlayer = 0x50u;      // the player's record
+constexpr uint32_t kRebirthPlayerSlot = 0x48u;  // in that record
+constexpr uint32_t kRebirthBytes = 0x68u;
+// The character select screen's task
+constexpr uint32_t kSelTaskPanels = 0x648u;      // how many panels it creates: Classic Mode 1, Training 2
+constexpr uint32_t kSelTaskBytes = 0x650u;
+constexpr uint32_t kPadSystemPointer = 0x805A0040u;
+constexpr uint32_t kPadStatusError = 0x38u;      // in gfPadStatus; 0: a controller is there
 // aiInput (a CPU fighter's controller): what the fighter reads from it, and which fighter it drives
 constexpr uint32_t kAiButtons = 0x0Cu;
 constexpr uint32_t kAiStickX = 0x10u;
@@ -120,6 +148,9 @@ static Match g_match;
 static uint8_t g_partner[kSlotSize] = {};  // as joined, for a Continue on a team stage
 static int g_partnerHudColor = kHudBlue;
 static uint32_t g_addedLoaders = 0;
+static CssPick g_pick;              // from the last Classic Mode character select screen
+static bool g_twoPanels = false;    // that screen has our second panel
+static bool g_cpuPanel = false;     // and it is a CPU one
 
 // The heaps a fighter slot had before it was moved to ours.
 struct SlotHeaps {
@@ -290,7 +321,8 @@ static void ClearExtraSlots(CpuContext* ctx) {
 }
 
 // Gives the partner a costume no other fighter of the same character wears, and remembers the match.
-static void Remember(CpuContext* ctx, uint8_t* mode, const Config& config, const Plan& plan, bool boss) {
+static void Remember(CpuContext* ctx, uint8_t* mode, const Config& config, const Plan& plan, bool boss,
+                     int changedSlot = -1) {
     const int partnerSlot = boss ? kBossPartnerSlot : kPartnerSlot;
     const auto colorsOf = [&](int fighter) {
         const uint32_t selectKind = Call(ctx, func_800AF708, static_cast<uint32_t>(fighter));
@@ -301,10 +333,15 @@ static void Remember(CpuContext* ctx, uint8_t* mode, const Config& config, const
         return selectKind == 0x28 ? 0 : Call(ctx, func_800AF93C, selectKind, color);
     };
     const int colors = colorsOf(plan.fighter);
-    const int color = PickColor(mode, plan.fighter, colors);
+    const int color = PickColor(mode, plan.fighter, colors, plan.fighter == config.fighter ? config.color : -1);
     uint8_t* partner = Slot(mode, partnerSlot);
     partner[kColor] = static_cast<uint8_t>(color);
     partner[kColorFile] = static_cast<uint8_t>(colors > 0 ? colorFileOf(plan.fighter, color) : 0);
+    if (changedSlot >= 0) {  // its color file was its old fighter's
+        uint8_t* enemy = Slot(mode, changedSlot);
+        const int fighter = enemy[kCharacter];
+        enemy[kColorFile] = static_cast<uint8_t>(colorsOf(fighter) > 0 ? colorFileOf(fighter, enemy[kColor]) : 0);
+    }
     const int moved = MoveDuplicateColors(mode, partnerSlot, colorsOf, colorFileOf);
     if (moved > 0) RT_LOGF(RT_TAG_HLE, "classic co-op: %d enemy costume(s) changed to keep the players' colors\n", moved);
 
@@ -332,18 +369,24 @@ static void AddPartner(CpuContext* ctx) {
     const uint32_t corpsAddress = GameGlobalMember(kGlobalCorps, kCorpsBytes);
     uint8_t* corps = corpsAddress != 0 ? Memory::GetPointer(corpsAddress, kCorpsBytes) : nullptr;
 
-    const Config config = LoadConfig();
+    const Config config = ApplyPick(LoadConfig(), g_pick);
     const Plan plan = MakePlan(mode, corps, config);
     if (plan.verdict != Verdict::Join) {
         RT_LOGF(RT_TAG_HLE, "classic co-op: no partner on this stage: %s\n", Reason(plan.verdict));
         return;
     }
-    Join(mode, corps, config, plan, [&](int index) { ResetSlot(ctx, modeAddress, index); });
+    const int changedSlot =
+        Join(mode, corps, config, plan, [&](int index) { ResetSlot(ctx, modeAddress, index); });
+    if (changedSlot >= 0) {
+        RT_LOGF(RT_TAG_HLE,
+                "classic co-op: five fighter families: enemy in player %d's place now plays 0x%02X, partner keeps 0x%02X\n",
+                changedSlot + 1, Slot(mode, changedSlot)[kCharacter], plan.fighter);
+    }
     if (plan.fighter != config.fighter) {
         RT_LOGF(RT_TAG_HLE, "classic co-op: fighter 0x%02X cannot join this stage, the partner plays 0x%02X\n",
                 config.fighter, plan.fighter);
     }
-    Remember(ctx, mode, config, plan, false);
+    Remember(ctx, mode, config, plan, false, changedSlot);
 }
 
 static void AddBossPartner(CpuContext* ctx) {
@@ -351,7 +394,7 @@ static void AddBossPartner(CpuContext* ctx) {
     if (modeAddress == 0) return;
     uint8_t* mode = Memory::GetPointer(modeAddress, kModeBytes);
 
-    const Config config = LoadConfig();
+    const Config config = ApplyPick(LoadConfig(), g_pick);
     const Plan plan = MakeBossPlan(mode, config);
     if (plan.verdict != Verdict::Join) {
         RT_LOGF(RT_TAG_HLE, "classic co-op: no partner on the final boss: %s\n", Reason(plan.verdict));
@@ -503,6 +546,37 @@ static void TrackFifthPlayer(uint32_t rule) {
     RT_LOGF(RT_TAG_HLE, "classic co-op: the match rule tracks %d players\n", g_match.fighters);
 }
 
+// Against the hands the partner has its own lives (its match slot's count, which the game already lowers at each of
+// its KOs) and P1 keeps the whole reserve, so only P1 running out ends the fight. The original update runs with the
+// reserve reading empty, which brings a fighter other than P1's back without taking a life or ending anything.
+static void UpdateRebirth(CpuContext* ctx) {
+    const uint32_t rebirth = ctx->gpr[3];
+    const uint8_t* mode = OurMatch();
+    const uint32_t player = mode != nullptr && g_match.boss && Memory::Contains(rebirth, kRebirthBytes)
+                                ? ReadPointer(rebirth + kRebirthPlayer, kRebirthPlayerSlot + 4)
+                                : 0;
+    const uint32_t adventure =
+        player != 0 && Memory::Read32(player + kRebirthPlayerSlot) == static_cast<uint32_t>(g_match.partnerSlot)
+            ? GameGlobalMember(kGlobalAdventure, kAdventureReserve + 1)
+            : 0;
+    if (adventure == 0) {
+        func_80950184(ctx);
+        return;
+    }
+    uint8_t* state = Memory::GetPointer(rebirth + kRebirthState, 1);
+    const int lives = static_cast<int8_t>(Slot(mode, g_match.partnerSlot)[kStock]);
+    if (*state == 1) {
+        RT_LOGF(RT_TAG_HLE, "classic co-op: partner KO'd, %d lives left, P1's reserve stays %d\n", lives,
+                static_cast<int8_t>(*Memory::GetPointer(adventure + kAdventureReserve, 1)));
+    }
+    if (lives <= 0 && *state >= 1 && *state <= 3) *state = 0;  // out: stays KO'd
+    uint8_t* reserve = Memory::GetPointer(adventure + kAdventureReserve, 1);
+    const uint8_t kept = *reserve;
+    *reserve = 0;
+    func_80950184(ctx);
+    *reserve = kept;
+}
+
 // The player whose fighter the current match has no memory for: the fifth on a stage, the partner against the
 // hands (that scene only has fighter heaps for two). -1 when the match needs no help.
 static int ExtraSlot() {
@@ -556,7 +630,7 @@ static void PrepareExtraSlot(CpuContext* ctx) {
     Memory::Write32(slot + kFtSlotInstanceHeap, kHeapType);
     Memory::Write32(slot + kFtSlotResourceHeap, kHeapType);
     // Kirby (kind 6) and Pokemon Trainer (0x1D/0x1F/0x21) need names for their extra areas: borrow slot 2's, which
-    // nobody uses when this fighter needs them (ChooseFighter on a stage; a hand is not a fighter).
+    // nobody uses when this fighter needs them (ChooseFighter and Join see to that on a stage; a hand is not a fighter).
     const bool subHeaps = kind == 6 || kind == 0x1D || kind == 0x1F || kind == 0x21;
     for (const uint32_t offset : kFtSlotSubHeapIds) {
         Memory::Write32(slot + offset, subHeaps ? Memory::Read32(slots + kFtSlotSize + offset) : 0xFF);
@@ -607,7 +681,103 @@ static void ColorPanel(CpuContext* ctx, uint32_t ifPlayer, uint32_t parameters) 
     *ctx = saved;
 }
 
+// The character select screen's memory, if it is Classic Mode's, else nullptr.
+static uint8_t* ClassicSelect() {
+    const uint32_t address = GameGlobalMember(kGlobalSelChar, kSelBytes);
+    if (address == 0) return nullptr;
+    uint8_t* sel = Memory::GetPointer(address, kSelBytes);
+    return sel[kSelMode] == kSelClassic ? sel : nullptr;
+}
+
+// Whether the game sees a controller on `port` (from 0). The status goes to a frame pushed on the guest stack.
+static bool ControllerConnected(CpuContext* ctx, int port) {
+    constexpr uint32_t kFrame = 0x100u;
+    const uint32_t system = ReadPointer(kPadSystemPointer, 4);
+    const uint32_t stack = ctx->gpr[1];
+    const uint32_t frame = (stack - kFrame) & ~0xFu;
+    if (system == 0 || !Memory::Contains(frame, kFrame)) return false;
+    Memory::Write32(frame, stack);
+    ctx->gpr[1] = frame;
+    const uint32_t status = frame + 8;
+    Memory::Write8(status + kPadStatusError, 0xFF);
+    Call(ctx, func_8002AE48, system, static_cast<uint32_t>(port), status);
+    ctx->gpr[1] = stack;
+    return *Memory::GetPointer(status + kPadStatusError, 1) == 0;
+}
+
+// The screen is about to find out who controls its panels (r3 the task, r4 int controller[4]).
+static void SetUpSelect(CpuContext* ctx) {
+    const uint32_t task = ctx->gpr[3];
+    const uint32_t controllers = ctx->gpr[4];
+    g_twoPanels = false;
+    g_cpuPanel = false;
+    uint8_t* sel = ClassicSelect();
+    const Config config = sel != nullptr ? ApplyPick(LoadConfig(), g_pick) : Config{};
+    if (sel == nullptr || !config.enabled || !Memory::Contains(task, kSelTaskBytes) ||
+        !Memory::Contains(controllers, 16) || Memory::Read32(task + kSelTaskPanels) != 1) {
+        if (sel != nullptr) g_pick = CssPick{};
+        func_806850F8(ctx);
+        return;
+    }
+    Memory::Write32(task + kSelTaskPanels, 2);
+    func_806850F8(ctx);
+
+    const CpuContext saved = *ctx;
+    const int first = static_cast<int32_t>(Memory::Read32(controllers));
+    const int second = SecondController(first, [&](int port) { return ControllerConnected(ctx, port); });
+    const uint32_t selectKind = Call(ctx, func_800AF708, static_cast<uint32_t>(config.fighter));
+    *ctx = saved;
+    Memory::Write32(controllers + 4, static_cast<uint32_t>(second));
+    PresetPanel(sel, config, static_cast<uint8_t>(selectKind));
+    g_twoPanels = true;
+    g_cpuPanel = second < 0;
+    if (g_cpuPanel) {
+        RT_LOGF(RT_TAG_HLE, "classic co-op: character select: no second controller, panel 2 is a CPU\n");
+    } else {
+        RT_LOGF(RT_TAG_HLE, "classic co-op: character select: player 2 on controller port %d\n", second + 1);
+    }
+}
+
+// The screen is about to create a panel (r4 its number). Built as for Training, the second one is a CPU's.
+static void CreatePanel(CpuContext* ctx) {
+    uint8_t* sel = g_cpuPanel && ctx->gpr[4] == 1 ? ClassicSelect() : nullptr;
+    if (sel == nullptr) {
+        func_80685684(ctx);
+        return;
+    }
+    sel[kSelMode] = kSelTraining;
+    func_80685684(ctx);
+    sel[kSelMode] = kSelClassic;
+}
+
+// The screen has saved its choices.
+static void ReadSelect() {
+    if (!g_twoPanels) return;
+    const uint8_t* sel = ClassicSelect();
+    if (sel == nullptr) return;
+    g_pick = ReadPick(sel);
+    if (!g_pick.valid) return;
+    RT_LOGF(RT_TAG_HLE, "classic co-op: panel 2: fighter 0x%02X, color %d, %s, level %d\n", g_pick.fighter,
+            g_pick.color, g_pick.human ? "human" : "CPU", g_pick.level);
+}
+
 }  // namespace ClassicCoop
+
+extern "C" void ClassicCoop_SelectControllers(CpuContext* ctx) {
+    ClassicCoop::SetUpSelect(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x806850F8, ClassicCoop_SelectControllers, "ClassicCoop_SelectControllers");
+
+extern "C" void ClassicCoop_SelectPanel(CpuContext* ctx) {
+    ClassicCoop::CreatePanel(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80685684, ClassicCoop_SelectPanel, "ClassicCoop_SelectPanel");
+
+extern "C" void ClassicCoop_SelectSave(CpuContext* ctx) {
+    func_806846E0(ctx);
+    ClassicCoop::ReadSelect();
+}
+REGISTER_NATIVE_FUNCTION_AS(0x806846E0, ClassicCoop_SelectSave, "ClassicCoop_SelectSave");
 
 extern "C" void ClassicCoop_SetupStage(CpuContext* ctx) {
     const CpuContext saved = *ctx;
@@ -684,3 +854,8 @@ extern "C" void ClassicCoop_LoadCopy(CpuContext* ctx) {
     ClassicCoop::LoadCopy(ctx);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x8082A0AC, ClassicCoop_LoadCopy, "ClassicCoop_LoadCopy");
+
+extern "C" void ClassicCoop_UpdateRebirth(CpuContext* ctx) {
+    ClassicCoop::UpdateRebirth(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80950184, ClassicCoop_UpdateRebirth, "ClassicCoop_UpdateRebirth");

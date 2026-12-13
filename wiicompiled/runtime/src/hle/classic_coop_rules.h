@@ -64,8 +64,8 @@ constexpr int kMaxFighters = 5;              // P1, the partner and three enemie
 constexpr int kMaxEnemies = kMaxFighters - 2;
 // The game loads the code of at most four fighter families at once: ftSlotManager has four module entries (0x8082C3C8)
 // and every memory layout has at most the four heaps OverlayFighter1..4 to load them into. A fifth family would need
-// both widened, so when player 1 and the three enemies already use four (e.g. Mario, Zelda, Ganondorf, Lucario on
-// Stage 11) ChooseFighter gives the partner one of those four instead.
+// both widened, so when player 1, the partner and the three enemies would make five (e.g. Mario, Luigi, Zelda,
+// Ganondorf, Lucario on Stage 11) Join changes the third enemy to player 1's or the partner's fighter.
 constexpr int kMaxFighterModules = 4;        // the game loads the code of at most four fighter families
 constexpr int kMario = 0x00;
 constexpr int kKirby = 0x06;
@@ -86,6 +86,8 @@ struct Config {
     int cpuLevel = 9;      // 1..9
     int port = 2;          // 1..4, for a human partner
     int hudColor = kHudBlue;  // the partner's damage panel
+    int color = -1;        // costume chosen on the character select screen, or -1: the first free one
+    int nameTag = -1;      // a human partner's name tag from that screen, or -1: the game's default
 };
 
 // The game's CPU level table (main.dol 0x8042B858): level 1..9 -> cpuRank 0..100.
@@ -221,6 +223,93 @@ inline const uint8_t* Slot(const uint8_t* mode, int index) {
     return mode + kSlotBase + static_cast<uint32_t>(index) * kSlotSize;
 }
 
+// gmSelCharData, the character select screen's memory (GameGlobal + 0x10)
+constexpr uint32_t kSelMode = 0x04;          // which kind of screen
+constexpr uint32_t kSelAreaKind = 0x0A;      // muSelchkind each panel starts on, 4 bytes per panel
+constexpr uint32_t kSelPlayers = 0xB8;       // gmPlayerInitData per panel, kSlotSize apart
+constexpr uint32_t kSelCharacter = 0x00;     // gmCharacterKind
+constexpr uint32_t kSelState = 0x01;         // as kState
+constexpr uint32_t kSelColor = 0x05;
+constexpr uint32_t kSelController = 0x07;    // controller + 1, 0 for none
+constexpr uint32_t kSelNameTag = 0x18;
+constexpr uint32_t kSelLevel = 0x1F;         // CPU level - 1
+constexpr uint32_t kSelBytes = 0x340;
+constexpr uint8_t kSelClassic = 0x04;
+constexpr uint8_t kSelTraining = 0x0A;       // the screen whose second panel is a CPU with a coin of its own
+constexpr uint8_t kNoNameTag = 0x78;
+constexpr uint8_t kNoSelectKind = 0x28;
+constexpr int kPokemonTrainer = 0x1D;        // only the screen offers him; the ini names his Pokemon instead
+
+// What was chosen for the second panel of the Classic Mode character select screen.
+struct CssPick {
+    bool valid = false;
+    bool human = false;
+    int fighter = kLuigi;
+    int color = 0;
+    int level = 9;       // 1..9
+    int controller = 1;  // the human's, from 0
+    int nameTag = kNoNameTag;
+};
+
+inline bool Playable(int kind) {
+    if (kind == kPokemonTrainer) return true;
+    for (const FighterName& f : kFighters) {
+        if (f.kind == kind) return true;
+    }
+    return false;
+}
+
+// Reads the second panel after the screen has saved it. Invalid if the panel was empty.
+inline CssPick ReadPick(const uint8_t* sel) {
+    const uint8_t* record = sel + kSelPlayers + kSlotSize;
+    CssPick pick;
+    if (record[kSelState] != kStateHuman && record[kSelState] != kStateCpu) return pick;
+    if (!Playable(record[kSelCharacter])) return pick;
+    pick.human = record[kSelState] == kStateHuman;
+    if (pick.human && record[kSelController] == 0) return pick;
+    pick.fighter = record[kSelCharacter];
+    pick.color = record[kSelColor];
+    pick.level = record[kSelLevel] < 9 ? record[kSelLevel] + 1 : 9;
+    pick.controller = pick.human ? record[kSelController] - 1 : 1;
+    pick.nameTag = record[kSelNameTag];
+    pick.valid = true;
+    return pick;
+}
+
+// The settings for a stage: what was chosen on the screen, over the ini.
+inline Config ApplyPick(Config config, const CssPick& pick) {
+    if (!pick.valid) return config;
+    config.human = pick.human;
+    config.fighter = pick.fighter;
+    config.color = pick.color;
+    if (pick.human) {
+        config.port = pick.controller + 1;
+        config.nameTag = pick.nameTag;
+    } else {
+        config.cpuLevel = pick.level;
+    }
+    return config;
+}
+
+// What the second panel shows when the screen opens. `selectKind` is the muSelchkind of config.fighter. Player 1's
+// costume is avoided if both start on the same fighter.
+inline void PresetPanel(uint8_t* sel, const Config& config, uint8_t selectKind) {
+    uint8_t* record = sel + kSelPlayers + kSlotSize;
+    int color = config.color < 0 ? 0 : config.color;
+    if (sel[kSelAreaKind] == selectKind && sel[kSelPlayers + kSelColor] == color) color = color == 0 ? 1 : 0;
+    if (selectKind != kNoSelectKind) sel[kSelAreaKind + 4] = selectKind;
+    record[kSelColor] = static_cast<uint8_t>(color);
+    record[kSelLevel] = static_cast<uint8_t>(std::clamp(config.cpuLevel, 1, 9) - 1);
+    record[kSelNameTag] = static_cast<uint8_t>(config.nameTag < 0 ? kNoNameTag : config.nameTag);
+}
+
+// The second controller: port 2, or port 1 when player 1 holds port 2. `connected(port)` is asked from 0.
+template <typename Connected>
+int SecondController(int first, Connected&& connected) {
+    const int port = first == 1 ? 0 : 1;
+    return connected(port) ? port : -1;
+}
+
 // Slots 1..3 that fight against the player: every occupied one that is not a built-in ally.
 inline std::vector<int> EnemySlots(const uint8_t* mode) {
     std::vector<int> enemies;
@@ -257,28 +346,35 @@ struct Plan {
     int fighters() const { return 2 + enemies; }
 };
 
-// The partner's fighter. A team stage's partner must differ from the team (the game could not tell their costumes
-// apart) and, against a Kirby team, must leave its slot's extra memory areas to the fifth slot. Elsewhere the only
-// limit is four fighter modules: with three different enemies, the partner copies player 1 or an enemy instead.
+// The partner's fighter: the configured one, except on a team stage, where it must differ from the team (the game could
+// not tell their costumes apart) and, against a Kirby team, must leave its slot's extra memory areas to the fifth slot.
 inline int ChooseFighter(int configured, int player, const std::vector<int>& enemyKinds, bool teamStage) {
+    if (!teamStage) return configured;
     std::vector<int> candidates = {configured, player};
     candidates.insert(candidates.end(), enemyKinds.begin(), enemyKinds.end());
     candidates.push_back(kMario);
     candidates.push_back(kLuigi);
+    const int team = Family(enemyKinds.front());
     for (const int kind : candidates) {
-        if (teamStage) {
-            const int team = Family(enemyKinds.front());
-            if (Family(kind) == team || (team == kKirby && NeedsSubHeaps(kind))) continue;
-        } else {
-            std::vector<int> families = {Family(player), Family(kind)};
-            for (const int enemy : enemyKinds) families.push_back(Family(enemy));
-            std::sort(families.begin(), families.end());
-            families.erase(std::unique(families.begin(), families.end()), families.end());
-            if (static_cast<int>(families.size()) > kMaxFighterModules) continue;
-        }
+        if (Family(kind) == team || (team == kKirby && NeedsSubHeaps(kind))) continue;
         return kind;
     }
     return configured;
+}
+
+// How many fighter code modules these fighters need between them.
+inline int FamilyCount(std::vector<int> kinds) {
+    for (int& kind : kinds) kind = Family(kind);
+    std::sort(kinds.begin(), kinds.end());
+    return static_cast<int>(std::unique(kinds.begin(), kinds.end()) - kinds.begin());
+}
+
+// The fighter an enemy changes to when a stage would need a fifth module: player 1's or the partner's, avoiding Kirby
+// and Pokemon Trainer (extra memory areas, more copy pools), and Kirby if it has to be one of those two.
+inline int SharedFighter(int player, int partner) {
+    if (!NeedsSubHeaps(player)) return player;
+    if (!NeedsSubHeaps(partner)) return partner;
+    return Family(player) == kKirby ? partner : player;
 }
 
 // `corps` is read on team stages only.
@@ -342,6 +438,7 @@ inline void FillPartner(uint8_t* mode, int index, const Config& config, int figh
         int controller = config.port - 1;
         if (controller == player[kController]) controller = player[kController] == 1 ? 0 : 1;
         partner[kController] = static_cast<uint8_t>(controller);
+        if (config.nameTag >= 0) partner[kNameTag] = static_cast<uint8_t>(config.nameTag);
     } else {
         partner[kController] = 0;
         partner[kNameTag] = 0;
@@ -352,9 +449,10 @@ inline void FillPartner(uint8_t* mode, int index, const Config& config, int figh
 
 // Puts the partner in slot 1 (replacing any built-in allies) and the enemies after it on one opposing team, and
 // turns Teams on with Team Attack off. Call only when the plan says Join. `resetSlot(i)` must restore slot i to
-// the game's empty default (fn_8004FF3C). Colors are left at 0 for the caller to pick.
+// the game's empty default (fn_8004FF3C). The partner's color is left at 0 for the caller to pick.
+// Returns the slot of the enemy that had to change fighter (its color is 0 too), or -1.
 template <typename ResetSlot>
-void Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, ResetSlot&& resetSlot) {
+int Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, ResetSlot&& resetSlot) {
     // A team stage's enemy slots are still empty: keep them as the game set them up, one slot further on.
     std::vector<std::array<uint8_t, kSlotSize>> enemies;
     std::vector<int> from;
@@ -373,6 +471,24 @@ void Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan,
         std::memcpy(copy.data(), Slot(mode, i), kSlotSize);
         enemies.push_back(copy);
     }
+    int changed = -1;  // index into enemies
+    if (!plan.teamStage && static_cast<int>(enemies.size()) == kMaxEnemies) {
+        const int player = Slot(mode, 0)[kCharacter];
+        std::vector<int> kinds = {player, plan.fighter};
+        for (const auto& enemy : enemies) kinds.push_back(enemy[kCharacter]);
+        if (FamilyCount(kinds) > kMaxFighterModules) {
+            auto& third = enemies.back();
+            third[kCharacter] = static_cast<uint8_t>(SharedFighter(player, plan.fighter));
+            third[kColor] = 0;
+            third[kColorFile] = 0;
+            changed = kMaxEnemies - 1;
+            // It must not need extra areas in the fifth slot. Five families mean the other two enemies do not.
+            if (NeedsSubHeaps(third[kCharacter])) {
+                std::rotate(enemies.begin(), enemies.end() - 1, enemies.end());
+                changed = 0;
+            }
+        }
+    }
     for (int i = 1; i < kMaxFighters; ++i) resetSlot(i);
 
     FillPartner(mode, kPartnerSlot, config, plan.fighter);
@@ -390,6 +506,7 @@ void Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan,
     }
     if (plan.teamStage) corps[kCorpsFirstSlot] = 2;
     SetCoopRules(mode, index);
+    return changed < 0 ? -1 : 2 + changed;
 }
 
 // The final boss. The hands are not fighters to the game (their slots are marked empty, but the game reads the hands
@@ -557,10 +674,14 @@ inline bool RestoreTeamPartner(uint8_t* mode, uint8_t* corps, const uint8_t* sav
     return true;
 }
 
-// The partner's color: the default one, or the next if player 1 plays the same fighter and wears it. Enemies do not
-// count; they move instead (MoveDuplicateColors).
-inline int PickColor(const uint8_t* mode, int fighter, int colors) {
+// The partner's color: the chosen one (`preferred`, or -1), else the default, else the next - never the one player 1
+// wears on the same fighter. Enemies do not count; they move instead (MoveDuplicateColors).
+inline int PickColor(const uint8_t* mode, int fighter, int colors, int preferred = -1) {
     const uint8_t* player = Slot(mode, 0);
+    if (preferred >= 0 && preferred < colors &&
+        (player[kCharacter] != fighter || player[kColor] != preferred)) {
+        return preferred;
+    }
     for (int color = 0; color < colors; ++color) {
         if (player[kCharacter] != fighter || player[kColor] != color) return color;
     }
