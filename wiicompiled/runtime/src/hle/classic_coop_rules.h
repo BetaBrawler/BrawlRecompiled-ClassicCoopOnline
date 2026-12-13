@@ -557,18 +557,43 @@ inline bool RestoreTeamPartner(uint8_t* mode, uint8_t* corps, const uint8_t* sav
     return true;
 }
 
-// The lowest color no other fighter of the same character wears.
-inline int PickColor(const uint8_t* mode, int fighter, int colors, int partnerSlot = kPartnerSlot) {
+// The partner's color: the default one, or the next if player 1 plays the same fighter and wears it. Enemies do not
+// count; they move instead (MoveDuplicateColors).
+inline int PickColor(const uint8_t* mode, int fighter, int colors) {
+    const uint8_t* player = Slot(mode, 0);
     for (int color = 0; color < colors; ++color) {
-        bool used = false;
-        for (int i = 0; i < kSlotCount; ++i) {
-            const uint8_t* slot = Slot(mode, i);
-            used = used || (i != partnerSlot && slot[kState] != kStateNone && slot[kCharacter] == fighter &&
-                            slot[kColor] == color);
-        }
-        if (!used) return color;
+        if (player[kCharacter] != fighter || player[kColor] != color) return color;
     }
     return 0;
+}
+
+// Every enemy wearing player 1's or the partner's costume changes to one that nobody of its character wears.
+// `colorsOf(fighter)` is the number of colors, `colorFileOf(fighter, color)` the file a color loads. Returns how many
+// enemies changed. A team stage's waves are not in these slots yet, and its partner is never the team's fighter.
+template <typename ColorsOf, typename ColorFileOf>
+int MoveDuplicateColors(uint8_t* mode, int partnerSlot, ColorsOf&& colorsOf, ColorFileOf&& colorFileOf) {
+    const auto wears = [&](int i, int fighter, int color) {
+        const uint8_t* slot = Slot(mode, i);
+        return slot[kState] != kStateNone && slot[kCharacter] == fighter && slot[kColor] == color;
+    };
+    int moved = 0;
+    for (int i = 1; i < kSlotCount; ++i) {
+        uint8_t* enemy = Slot(mode, i);
+        if (i == partnerSlot || enemy[kState] == kStateNone) continue;
+        const int fighter = enemy[kCharacter];
+        if (!wears(0, fighter, enemy[kColor]) && !wears(partnerSlot, fighter, enemy[kColor])) continue;
+        const int colors = colorsOf(fighter);
+        for (int color = 0; color < colors; ++color) {
+            bool used = false;
+            for (int j = 0; j < kSlotCount; ++j) used = used || (j != i && wears(j, fighter, color));
+            if (used) continue;
+            enemy[kColor] = static_cast<uint8_t>(color);
+            enemy[kColorFile] = static_cast<uint8_t>(colorFileOf(fighter, color));
+            ++moved;
+            break;
+        }
+    }
+    return moved;
 }
 
 }  // namespace ClassicCoop

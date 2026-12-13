@@ -14,6 +14,9 @@
 //   aiInput::update (sora_melee 0x808FE2F8): a CPU partner's controls against the hands.
 //   IfPlayer's setup (main.dol 0x800E08A0): the damage panel colors.
 //   ftSlotManager's createSlot (sora_melee 0x8082C050): gives the fighter without memory of its own an extra heap.
+//   Kirby's copy pool assignment and loading (sora_melee 0x808299AC, 0x8082A0AC): a fourth pool, at the top of the
+//     extra memory, for a Kirby with four other players.
+//   The same stage setup also keeps the players' costume colors: an enemy wearing one of them changes instead.
 //
 // REGISTER_NATIVE_FUNCTION_AS, not REGISTER_NATIVE_FUNCTION: only the _AS form keeps the translated original
 // (func_XXXXXXXX) in the build, so the hook can call it.
@@ -41,6 +44,8 @@ extern "C" void func_80944F1C(CpuContext* ctx);  // sets which player loaders ex
 extern "C" void func_808FE2F8(CpuContext* ctx);  // aiInput::update(this), a CPU fighter's controller, translated
 extern "C" void func_80946004(CpuContext* ctx);  // player loader update(loader), translated
 extern "C" void func_800E08A0(CpuContext* ctx);  // IfPlayer setup(this, parameters), translated
+extern "C" void func_808299AC(CpuContext* ctx);  // Kirby's slot takes a copy pool for another slot
+extern "C" void func_8082A0AC(CpuContext* ctx);  // loads Kirby's copy files for another slot
 extern "C" void func_800E20CC(CpuContext* ctx);  // IfPlayer panel color(this, color, parameter)
 extern "C" void func_8082C050(CpuContext* ctx);  // ftSlotManager::createSlot(kind, costume, _, slot), translated
 extern "C" void func_800AF8D0(CpuContext* ctx);  // number of colors of (muSelchkind)
@@ -82,9 +87,24 @@ constexpr uint32_t kRulePlayerCount = 0x104u;  // stOperatorRuleMelee: how many 
 // (projects/brawl/module_layout.json ends 0x94BA1FE0), inside the 128 MB the runtime maps. The console has nothing
 // there, so no game allocation can land in it.
 constexpr uint32_t kHeapAddress = 0x94C00000u;
-constexpr uint32_t kHeapSize = 0x00700000u;
-constexpr uint32_t kHeapName = kHeapAddress + kHeapSize;
+constexpr uint32_t kHeapRegionSize = 0x00700000u;  // the extra heap, then Kirby's extra copy pool
+constexpr uint32_t kKirbyPoolSize = 0x000B4000u;   // one of Kirby's copy pools (0x99000) plus its small file's share
+constexpr uint32_t kHeapSize = kHeapRegionSize - kKirbyPoolSize;  // one vanilla fighter needs 0x62D000 at most
+constexpr uint32_t kHeapName = kHeapAddress + kHeapRegionSize;
+constexpr uint32_t kKirbyPoolAddress = kHeapAddress + kHeapSize;
+constexpr uint32_t kKirbyPoolName = kHeapName + 0x10u;
 constexpr uint32_t kHeapType = 0x3Bu;            // unused by the vanilla game
+constexpr uint32_t kHeapTypes = 0x48u;
+// Fighter slot fields for Kirby's copies: three pools of {heap type, owner slot number, owner kind, pointer, index}.
+constexpr uint32_t kFtSlotManager = 0x80B87C50u;  // pointer to ftSlotManager {slots, count}
+constexpr uint32_t kFtSlotNumber = 0x174u;
+constexpr uint32_t kFtSlotCopyPools = 0x490u;
+constexpr uint32_t kCopyPoolStride = 0x14u;
+constexpr uint32_t kCopyPoolOwner = 0x04u;
+constexpr uint32_t kCopyPoolKind = 0x08u;
+constexpr uint32_t kCopyPoolIndex = 0x10u;
+constexpr int kCopyPools = 3;
+constexpr uint32_t kKirbySmallHeapType = 0x20u;  // FighterKirbyResource1
 constexpr uint32_t kHeapTable = 0x80494958u;     // gfHeapManager: 16 bytes per heap type, pool at +4
 constexpr uint32_t kFighter4Resource = 0x15u;    // what slots 4 and up use in vanilla
 
@@ -272,13 +292,21 @@ static void ClearExtraSlots(CpuContext* ctx) {
 // Gives the partner a costume no other fighter of the same character wears, and remembers the match.
 static void Remember(CpuContext* ctx, uint8_t* mode, const Config& config, const Plan& plan, bool boss) {
     const int partnerSlot = boss ? kBossPartnerSlot : kPartnerSlot;
-    const uint32_t selectKind = Call(ctx, func_800AF708, static_cast<uint32_t>(plan.fighter));
-    const int colors = selectKind == 0x28 ? 0 : static_cast<int>(Call(ctx, func_800AF8D0, selectKind));
-    const int color = PickColor(mode, plan.fighter, colors, partnerSlot);
-    const uint32_t colorFile = selectKind == 0x28 ? 0 : Call(ctx, func_800AF93C, selectKind, color);
+    const auto colorsOf = [&](int fighter) {
+        const uint32_t selectKind = Call(ctx, func_800AF708, static_cast<uint32_t>(fighter));
+        return selectKind == 0x28 ? 0 : static_cast<int>(Call(ctx, func_800AF8D0, selectKind));
+    };
+    const auto colorFileOf = [&](int fighter, int color) {
+        const uint32_t selectKind = Call(ctx, func_800AF708, static_cast<uint32_t>(fighter));
+        return selectKind == 0x28 ? 0 : Call(ctx, func_800AF93C, selectKind, color);
+    };
+    const int colors = colorsOf(plan.fighter);
+    const int color = PickColor(mode, plan.fighter, colors);
     uint8_t* partner = Slot(mode, partnerSlot);
     partner[kColor] = static_cast<uint8_t>(color);
-    partner[kColorFile] = static_cast<uint8_t>(colorFile);
+    partner[kColorFile] = static_cast<uint8_t>(colors > 0 ? colorFileOf(plan.fighter, color) : 0);
+    const int moved = MoveDuplicateColors(mode, partnerSlot, colorsOf, colorFileOf);
+    if (moved > 0) RT_LOGF(RT_TAG_HLE, "classic co-op: %d enemy costume(s) changed to keep the players' colors\n", moved);
 
     g_match.active = true;
     g_match.boss = boss;
@@ -349,19 +377,120 @@ static void RestoreAfterContinue() {
 }
 
 // Creates the extra fighter heap the first time it is needed; it then stays for the rest of the run.
-static bool EnsureHeap(CpuContext* ctx) {
-    const uint32_t entry = kHeapTable + kHeapType * 16u;
-    if (!Memory::Contains(entry, 16) || !Memory::Contains(kHeapAddress, kHeapSize + 16)) return false;
+// Makes a memory pool at a fixed place and registers it under a gfHeapManager heap type, unless it is there already.
+// False if something else holds the type.
+static bool EnsurePool(CpuContext* ctx, uint32_t type, uint32_t address, uint32_t size, uint32_t nameAddress,
+                       const char* name) {
+    const uint32_t entry = kHeapTable + type * 16u;
+    if (!Memory::Contains(entry, 16) || !Memory::Contains(kHeapAddress, kHeapRegionSize + 32)) return false;
     const uint32_t pool = Memory::Read32(entry + 4);
-    if (pool == kHeapAddress) return true;
+    if (pool == address) return true;
     if (pool != 0) return false;
-    std::memcpy(Memory::GetPointer(kHeapName, 12), "ClassicCoop", 12);
-    Call(ctx, func_800259A4, kHeapAddress, kHeapSize, kHeapName);
-    Memory::Write8(kHeapAddress + 0x24u, 1);  // as gfHeapManager::createHeap does
-    Call(ctx, func_80024458, kHeapType, kHeapAddress);
-    Call(ctx, func_800262FC, kHeapAddress, kHeapType, 0);
-    RT_LOGF(RT_TAG_HLE, "classic co-op: extra fighter heap: %u bytes at 0x%08X\n", kHeapSize, kHeapAddress);
+    std::memcpy(Memory::GetPointer(nameAddress, 16), name, std::strlen(name) + 1);
+    Call(ctx, func_800259A4, address, size, nameAddress);
+    Memory::Write8(address + 0x24u, 1);  // as gfHeapManager::createHeap does
+    Call(ctx, func_80024458, type, address);
+    Call(ctx, func_800262FC, address, type, 0);
+    RT_LOGF(RT_TAG_HLE, "classic co-op: %s heap: type 0x%02X, %u bytes at 0x%08X\n", name, type, size, address);
     return true;
+}
+
+static bool EnsureHeap(CpuContext* ctx) {
+    return EnsurePool(ctx, kHeapType, kHeapAddress, kHeapSize, kHeapName, "ClassicCoop");
+}
+
+// Kirby keeps one copy pool per other player, and the game makes three. With five fighters he has four others, and
+// the game hands the fourth "pool -1", whose heap is garbage. Give that one a pool of its own.
+struct KirbyOverflow {
+    uint32_t kirby = 0;    // Kirby's fighter slot
+    uint32_t other = 0;    // the slot number of the player without a pool
+    uint32_t type = 0;     // heap type of the extra pool
+};
+static KirbyOverflow g_kirbyOverflow;
+
+static uint32_t KirbyPoolField(uint32_t kirby, int pool, uint32_t field) {
+    return kirby + kFtSlotCopyPools + static_cast<uint32_t>(pool) * kCopyPoolStride + field;
+}
+
+// The game has no spare heap type, but each fighter slot has names for three copy pools that only a Kirby in that slot
+// uses. A Kirby with four others is the only Kirby, so borrow the second name of another slot: slot 0's, or slot 2's
+// when Kirby is in slot 0. (A Kirby in the fifth slot borrows slot 1's names, which this leaves alone.)
+static bool EnsureKirbyPool(CpuContext* ctx, uint32_t kirby) {
+    if (!Memory::Contains(kFtSlotManager, 4)) return false;
+    const uint32_t manager = Memory::Read32(kFtSlotManager);
+    if (!Memory::Contains(manager, 8)) return false;
+    const uint32_t slots = Memory::Read32(manager);
+    const uint32_t lender = Memory::Read32(kirby + kFtSlotNumber) == 0 ? 2 : 0;
+    const uint32_t nameOfPool = slots + lender * kFtSlotSize + kFtSlotSubHeapIds[1];
+    if (!Memory::Contains(nameOfPool, 4)) return false;
+    const uint32_t type = Memory::Read32(nameOfPool);
+    if (type >= kHeapTypes) return false;
+    const CpuContext saved = *ctx;  // the calls below use the arguments' registers
+    const bool ready = EnsurePool(ctx, type, kKirbyPoolAddress, kKirbyPoolSize, kKirbyPoolName, "CoopKirby");
+    *ctx = saved;
+    g_kirbyOverflow.type = type;
+    return ready;
+}
+
+// The game gives Kirby (r3) a copy pool for another player's slot (r4).
+static void AssignCopyPool(CpuContext* ctx) {
+    const uint32_t kirby = ctx->gpr[3];
+    const uint32_t other = ctx->gpr[4];
+    if (!Memory::Contains(kirby, kFtSlotSize) || !Memory::Contains(other, kFtSlotSize)) {
+        func_808299AC(ctx);
+        return;
+    }
+    const uint32_t number = Memory::Read32(other + kFtSlotNumber);
+    bool full = true;
+    for (int pool = 0; pool < kCopyPools; ++pool) {
+        const uint32_t owner = Memory::Read32(KirbyPoolField(kirby, pool, kCopyPoolOwner));
+        full = full && owner != 0xFFFFFFFFu && owner != number;
+    }
+    if (!full) {
+        if (g_kirbyOverflow.kirby == kirby && g_kirbyOverflow.other == number) g_kirbyOverflow.kirby = 0;
+        func_808299AC(ctx);
+        return;
+    }
+    if (!EnsureKirbyPool(ctx, kirby)) {
+        RT_LOGF(RT_TAG_HLE, "classic co-op: no copy pool for player %u: Kirby cannot copy them\n", number + 1);
+        return;
+    }
+    // Let the game register the player as if the first pool were free, then give that pool back to its owner. The
+    // load below swaps the extra pool in.
+    const uint32_t ownerField = KirbyPoolField(kirby, 0, kCopyPoolOwner);
+    const uint32_t kindField = KirbyPoolField(kirby, 0, kCopyPoolKind);
+    const uint32_t costumeField = KirbyPoolField(kirby, 0, kCopyPoolIndex);
+    const uint32_t owner = Memory::Read32(ownerField);
+    const uint32_t kind = Memory::Read32(kindField);
+    const uint32_t index = Memory::Read32(costumeField);
+    Memory::Write32(ownerField, 0xFFFFFFFFu);
+    func_808299AC(ctx);
+    Memory::Write32(ownerField, owner);
+    Memory::Write32(kindField, kind);
+    Memory::Write32(costumeField, index);
+    g_kirbyOverflow.kirby = kirby;
+    g_kirbyOverflow.other = number;
+    RT_LOGF(RT_TAG_HLE, "classic co-op: Kirby copies player %u from the extra copy pool\n", number + 1);
+}
+
+// The game loads Kirby's copy files for one player: r3 Kirby's slot, r4 their slot number, r6 which of the three
+// small-file heaps (types 0x20..0x22), r7 the pool.
+static void LoadCopy(CpuContext* ctx) {
+    const uint32_t kirby = ctx->gpr[3];
+    const uint32_t pool = ctx->gpr[7];
+    if (g_kirbyOverflow.kirby != kirby || g_kirbyOverflow.other != ctx->gpr[4] ||
+        pool >= static_cast<uint32_t>(kCopyPools) || !Memory::Contains(kirby, kFtSlotSize) ||
+        Memory::Read32(KirbyPoolField(kirby, static_cast<int>(pool), kCopyPoolOwner)) == ctx->gpr[4]) {
+        func_8082A0AC(ctx);
+        return;
+    }
+    // Both files go to the extra pool: the name the game reads for the pool, and the small-file heap it computes.
+    const uint32_t nameField = KirbyPoolField(kirby, static_cast<int>(pool), 0);
+    const uint32_t name = Memory::Read32(nameField);
+    Memory::Write32(nameField, g_kirbyOverflow.type);
+    ctx->gpr[6] = g_kirbyOverflow.type - kKirbySmallHeapType;
+    func_8082A0AC(ctx);
+    Memory::Write32(nameField, name);
 }
 
 // The match rule tracks players 1..4 (7 in Multi-Man Brawl). A fifth fighter it does not track neither counts as
@@ -545,3 +674,13 @@ extern "C" void ClassicCoop_PlayerPanel(CpuContext* ctx) {
     ClassicCoop::ColorPanel(ctx, ifPlayer, parameters);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x800E08A0, ClassicCoop_PlayerPanel, "ClassicCoop_PlayerPanel");
+
+extern "C" void ClassicCoop_AssignCopyPool(CpuContext* ctx) {
+    ClassicCoop::AssignCopyPool(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x808299AC, ClassicCoop_AssignCopyPool, "ClassicCoop_AssignCopyPool");
+
+extern "C" void ClassicCoop_LoadCopy(CpuContext* ctx) {
+    ClassicCoop::LoadCopy(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8082A0AC, ClassicCoop_LoadCopy, "ClassicCoop_LoadCopy");
