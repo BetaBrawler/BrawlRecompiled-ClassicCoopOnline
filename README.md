@@ -107,7 +107,7 @@ and `tools\package-linux.sh` make the Linux download in WSL from the same transl
 - **Dolphin Emulator** for the reference behaviour of the SD slot and data files (DSP coefficients, Wii system
   files), GPL-2.0-or-later
 - Symbol names from the [Brawl decompilation](https://github.com/doldecomp/brawl) and Dolphin's signature database
-
+- **Classic Mode Co-op (Local & Online):** BetaBrawler, with AI coding assistance from Claude (Anthropic)
 ## License
 
 GPLv3, see [`wiicompiled/LICENSE`](wiicompiled/LICENSE). Bundled third-party components keep their own licenses.
