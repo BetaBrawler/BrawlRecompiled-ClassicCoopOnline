@@ -1,4 +1,4 @@
-# Brawl Recompiled — Classic Co-op Online
+﻿# Brawl Recompiled â€” Classic Co-op Online
 
 A native PC port of **Super Smash Bros. Brawl** (Wii, 2008), made by statically recompiling the game's PowerPC code
 (`main.dol` and all 126 `.rel` modules) to C++ with [WiiCompiled](https://github.com/patchzyy/Wiicompiled), extended with **full 2-Player Classic Mode Co-op (Local & Online)**. No emulator: the game runs as a native Windows program.
@@ -19,13 +19,13 @@ A native PC port of **Super Smash Bros. Brawl** (Wii, 2008), made by statically 
 
 ## Features - Classic Mode Co-op Features (New in This Fork)
 
-- **2-Player Classic Mode Co-op (Local & Online):** Play through the entire Classic Mode campaign with a second human player—either locally on the same PC or online via **F9** netplay.
+- **2-Player Classic Mode Co-op (Local & Online):** Play through the entire Classic Mode campaign with a second human playerâ€”either locally on the same PC or online via **F9** netplay.
 - **Seamless Character Select & Reserves:**
-  - **Local Co-op:** Enter **Solo → Classic** and press **Start** on Controller 2 (or click the top header of Panel 2) to toggle Player 2 between **Human (`HMN`)**, **CPU**, and **None (`N/A`)**.
+  - **Local Co-op:** Enter **Solo â†’ Classic** and press **Start** on Controller 2 (or click the top header of Panel 2) to toggle Player 2 between **Human (`HMN`)**, **CPU**, and **None (`N/A`)**.
   - **Online Co-op:** Panel 2 opens automatically as **Human** when a 2-player online session is active.
-  - Shared reserve stock pool across all stages, Continue support, and a dynamic **1.4× co-op camera** zoom-out.
+  - Shared reserve stock pool across all stages, Continue support, and a dynamic **1.4Ã— co-op camera** zoom-out.
 - **2-Human Break the Targets:** Both human players enter and play **Break the Targets** bonus stages together (when Panel 2 is set to **CPU**, Player 1 plays solo as usual).
-- **Full Boss & Ally Support:** Full co-op support for the **Master Hand & Crazy Hand** final battle and **Pokémon Trainer** ally.
+- **Full Boss & Ally Support:** Full co-op support for the **Master Hand & Crazy Hand** final battle and **PokÃ©mon Trainer** ally.
 - **Smart CPU Grab-Escape Mashing:** When playing with a CPU partner, the CPU automatically mashes out of normal fighter grabs and **Master Hand / Crazy Hand** grabs based on its CPU level.
 - **Clean Online Disconnect Handling:** Closing the window or leaving mid-run immediately notifies the peer and cleanly resets co-op state back to offline mode without hanging.
 
@@ -98,6 +98,7 @@ and `tools\package-linux.sh` make the Linux download in WSL from the same transl
 ## Credits
 
 - **Port:** JosiahG
+- **Classic Mode Co-op (Local & Online):** BetaBrawler, with AI coding assistance from Claude (Anthropic)
 - **[WiiCompiled](https://github.com/patchzyy/Wiicompiled)** (the recompiler and runtime) by patchzyy and
   contributors, GPLv3
 - **Aurora** by Luke Street, MIT; Dawn, SDL3 and the other components listed in
