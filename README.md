@@ -12,13 +12,9 @@ A native PC port of **Super Smash Bros. Brawl** (Wii, 2008), made by statically 
 ## Screenshots
 | | |
 |---|---|
-| ![Opening](screenshots/01_opening.jpg) | ![Main menu](screenshots/02_main_menu.jpg) |
-| ![Character select](screenshots/03_character_select.jpg) | ![Stage select](screenshots/04_stage_select.jpg) |
-| ![Castle Siege](screenshots/06_castle_siege_2.jpg) | ![The Subspace Emissary: Kirby](screenshots/07_subspace_kirby.jpg) |
-| ![The Subspace Emissary: Kirby vs Mario](screenshots/08_subspace_vs.jpg) | ![The Subspace Emissary's first battle](screenshots/09_subspace_battle.jpg) |
-| ![REX's roster](screenshots/10_rex_roster.jpg) | ![A REX match: Ivysaur vs Incineroar](screenshots/11_rex_match.jpg) |
-| ![The options menu](screenshots/12_options_menu.jpg) | ![Save states and fast-forward](screenshots/13_save_states_fast_forward.jpg) |
-| ![Cheats](screenshots/14_cheats.jpg) | ![The giant fighters cheat](screenshots/16_giant_fighters_cheat.jpg) |
+| ![Menu](screenshots/menu.png) | ![2 Human Player](screenshots/2pclassic.png) |
+| ![Stage 2](screenshots/stage2.png) | ![Stage 5](screenshots/stage5.png) |
+| ![Stage 11](screenshots/stage11.png) | ![Master Hand and Crazy Hand](screenshots/final.png) |
 
 ![Battlefield on a 32:9 screen: more of the stage, the HUD kept in the middle](screenshots/15_ultrawide_32x9.jpg)
 
