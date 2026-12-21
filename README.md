@@ -16,7 +16,6 @@ A native PC port of **Super Smash Bros. Brawl** (Wii, 2008), made by statically 
 | ![Stage 2](screenshots/stage2.png) | ![Stage 5](screenshots/stage5.png) |
 | ![Stage 11](screenshots/stage11.png) | ![Master Hand and Crazy Hand](screenshots/final.png) |
 
-![Battlefield on a 32:9 screen: more of the stage, the HUD kept in the middle](screenshots/15_ultrawide_32x9.jpg)
 
 ## Features - Classic Mode Co-op Features (New in This Fork)
 
