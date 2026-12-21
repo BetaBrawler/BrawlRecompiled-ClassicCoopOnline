@@ -4,7 +4,7 @@ A native PC port of **Super Smash Bros. Brawl** (Wii, 2008), made by statically 
 (`main.dol` and all 126 `.rel` modules) to C++ with [WiiCompiled](https://github.com/patchzyy/Wiicompiled), extended with **full 2-Player Classic Mode Co-op (Local & Online)**. No emulator: the game runs as a native Windows program.
 
 
-![Donkey Kong vs the Ice Climbers on Castle Siege, rendered at 4K](screenshots/05_castle_siege.jpg)
+![Ness and Lucas in Classic Mode Menu](screenshots/menu classic.png)
 
 **Fork Focus & Compatibility Notice:**
 > This fork adds **2-Player Classic Mode Co-op** (both locally and over **F9** online netplay). It is built and tested for **Vanilla Brawl (USA, RSBE01, revision 1) only**. SD-card mods such as **Project+**, **Project+Ex**, **Super Smash REX**, **Brawl Minus**, and **Legacy XP** have **not** been tested with these co-op changes and are unsupported here.
