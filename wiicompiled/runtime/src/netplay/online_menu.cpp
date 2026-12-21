@@ -64,7 +64,7 @@ bool ServerReady() { return Netplay::Relay::Enabled(); }
 
 std::string BuildLabel() {
     const std::string build = Gecko::BuildIdentity();
-    return build == "vanilla" ? "Vanilla Brawl" : build.substr(0, build.find(' '));
+    return Gecko::VanillaBuild() ? "Vanilla Brawl" : build.substr(0, build.find(' '));
 }
 
 void SaveName() {

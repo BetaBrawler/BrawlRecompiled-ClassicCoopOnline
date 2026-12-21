@@ -36,6 +36,8 @@ struct RuntimeUserConfig {
     std::optional<bool> forceAspect169;
     std::optional<int32_t> aspectMode;  // 0 original 4:3, 1 16:9, 2 fill the window (DisplaySettings)
     std::optional<std::string> language;  // [game] language: en fr de es it (the Wii system language SCGetLanguage reports)
+    std::optional<bool> netplayDesyncDump;   // desync_dump under [netplay] or [network]: write block hashes when a desync is found
+    std::optional<int32_t> netplayMinDelay;  // [netplay] min_input_delay: frames, 2..8 (the host's value is the session's floor)
     std::optional<int32_t> gpuCompat;  // 0 auto (by graphics adapter), 1 on, 2 off (AuroraGpuCompat)
     std::optional<int32_t> windowPosX;
     std::optional<int32_t> windowPosY;
@@ -546,6 +548,19 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     }
 
     config.language = FindConfigValue<std::string>(document, "game", "language");
+    // [netplay] or [network]: both names are taken, so a key put under the wrong one still works.
+    for (const char* section : {"netplay", "network"}) {
+        if (auto value = FindConfigInt(document, section, "min_input_delay"); value && *value >= 2 && *value <= 8) {
+            config.netplayMinDelay = *value;
+            break;
+        }
+    }
+    for (const char* section : {"netplay", "network"}) {
+        if (auto value = FindConfigValue<bool>(document, section, "desync_dump")) {
+            config.netplayDesyncDump = *value;
+            break;
+        }
+    }
     config.widescreen = FindConfigValue<bool>(document, "video", "widescreen");
     config.forceAspect169 = FindConfigValue<bool>(document, "video", "force_16_9");
     if (auto value = FindConfigInt(document, "video", "aspect_mode"); value && *value >= 0 && *value <= 3) {
@@ -1006,6 +1021,18 @@ inline uint32_t Language() {
         if (value == kCodes[i]) return i;
     }
     return 1;
+}
+
+// Online play: the fewest frames of input delay the host will start a session with (the delay is otherwise picked from the
+// ping, which Wi-Fi jitter beats). Config.toml, min_input_delay = 2..8 under [netplay] (or [network]); 4 without it.
+inline uint32_t NetplayMinInputDelay() {
+    return static_cast<uint32_t>(Get().netplayMinDelay.value_or(4));
+}
+
+// Online play: hash every slice in 4 KiB blocks and write Netplay/desync_f*.txt when two devices disagree, for finding
+// what differs. Off unless Config.toml has desync_dump = true under [netplay] (or [network]).
+inline bool NetplayDesyncDump() {
+    return Get().netplayDesyncDump.value_or(false);
 }
 
 // Display aspect (DisplaySettings): 0 original 4:3, 1 16:9, 2 fill the window or screen, 3 cinematic 2.39:1.

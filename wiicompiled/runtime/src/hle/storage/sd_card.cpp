@@ -567,7 +567,7 @@ bool OpenLocked() {
     g_tried = true;
     // Online (deterministic mode) a vanilla game has no card at all, so an empty SD folder on one player's PC and none
     // on another's can't make their games differ.
-    if (RuntimeConfigFile::ModsVanilla() || (DetClock::Enabled() && Gecko::BuildIdentity() == "vanilla")) {
+    if (RuntimeConfigFile::ModsVanilla() || (DetClock::Enabled() && Gecko::VanillaBuild())) {
         RT_LOGF(RT_TAG_NAND, "[sd] vanilla (no mods) chosen: no SD card\n");
         return false;
     }

@@ -2,6 +2,7 @@
 
 #include "aurora_events.h"
 #include "nand_path.h"
+#include "netplay_session.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 
@@ -234,6 +235,7 @@ void RestartGame() {
 }
 
 void EndSession() {
+    NetplaySession::Leave();  // the restart below ends the process without running its exit handlers
     PrepareToLeave();
     WindowPlacementPersistence::Flush(true);
     RestartProcess();

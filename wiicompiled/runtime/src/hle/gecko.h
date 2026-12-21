@@ -12,8 +12,10 @@ namespace Gecko {
 // Before the game's entry point runs: the code list, gc.txt's pokes and the handler hook. No-op without codes.
 void Install();
 // Which build this game runs, for network play to check that everyone runs the same one: "vanilla" without codes,
-// otherwise the codes' SD folder and a hash of the code list.
+// otherwise the codes' SD folder and a hash of the code list; then the Classic co-op version.
 std::string BuildIdentity();
+// No mod codes.
+bool VanillaBuild();
 // A problem with how the mods are laid out on the SD card, for the player (empty when there is none).
 const std::string& SetupProblem();
 // Cheats (UserData/Cheats/RSBE01.ini, Dolphin's format), after the mods' codes in the same list.

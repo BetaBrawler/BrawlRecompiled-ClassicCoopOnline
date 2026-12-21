@@ -1,6 +1,7 @@
 #include "gx_guest_write.h"
 
 #include "memory.h"
+#include "netplay_session.h"
 #include "runtime_log.h"
 
 #include <aurora/gfx.h>
@@ -51,6 +52,7 @@ void GuestWriteNotifyHook(const void* hostPtr, size_t size) noexcept {
         return;
     }
     NotifyWrite(addr, static_cast<uint32_t>(size));
+    NetplaySession::NoteGpuWrite(addr, static_cast<uint32_t>(size));
 }
 
 GuestRamAlias ResolveAlias(uint32_t guestBase, size_t size) noexcept {

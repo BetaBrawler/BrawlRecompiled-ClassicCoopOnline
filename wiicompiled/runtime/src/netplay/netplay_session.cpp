@@ -6,6 +6,7 @@
 #include "hle/audio/ax_dsp.h"
 #include "memory.h"
 #include "netplay/net_socket.h"
+#include "runtime_config.h"
 #include "runtime_log.h"
 
 #include <xxhash.h>
@@ -16,7 +17,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -257,8 +260,15 @@ struct RemoteState {
     Clock::time_point lastSent{};
 };
 
+// One 4 KiB block of a hashed slice, for finding what differs after a desync.
+struct BlockHash {
+    uint32_t address;
+    uint32_t hash;
+};
+
 struct Session {
     Session() { hashFrames.fill(kNone); }
+    std::array<std::vector<BlockHash>, kRing> blocks;  // per hashed frame, like `hashes`
     Config config;
     Netplay::UdpSocket socket;
     Netplay::Address hostAddress{};
@@ -382,6 +392,30 @@ void SendAllLocked(Session& s) {
     }
 }
 
+// Writes this device's block hashes for a hashed frame to Netplay/desync_f<frame>_p<player>.txt. Both devices write one;
+// the lines that differ between the two files are the 4 KiB blocks of guest memory that disagree. Called with the lock held.
+void DumpBlocks(Session& s, uint32_t frame) {
+    if (s.hashFrames[frame % kRing] != frame || s.blocks[frame % kRing].empty()) {
+        return;  // not hashed here, or the block hashes are off (Config.toml desync_dump)
+    }
+    std::error_code ec;
+    const auto directory = RuntimeConfigFile::ApplicationDataDirectory() / "Netplay";
+    std::filesystem::create_directories(directory, ec);
+    char name[64];
+    std::snprintf(name, sizeof(name), "desync_f%u_p%d.txt", frame, s.config.localSlot + 1);
+    FILE* file = std::fopen((directory / name).string().c_str(), "w");
+    if (file == nullptr) {
+        return;
+    }
+    std::fprintf(file, "frame %u slice %u hash %016llx\n", frame, frame % kHashSlices,
+                 static_cast<unsigned long long>(s.hashes[frame % kRing]));
+    for (const BlockHash& block : s.blocks[frame % kRing]) {
+        std::fprintf(file, "%08X %08X\n", block.address, block.hash);
+    }
+    std::fclose(file);
+    RT_LOGF(RT_TAG_RUNTIME, "netplay: wrote %s (compare it with the other player's)\n", (directory / name).string().c_str());
+}
+
 void NoteHash(Session& s, uint32_t frame, uint64_t hash, int fromSlot) {
     if (frame == kNone || s.hashFrames[frame % kRing] != frame) {
         return;  // not computed here yet (or too old to compare)
@@ -390,6 +424,7 @@ void NoteHash(Session& s, uint32_t frame, uint64_t hash, int fromSlot) {
         s.desyncFrame = frame == 0 ? 1 : frame;
         RT_LOGF(RT_TAG_RUNTIME, "netplay: DESYNC - player %d's memory differs from ours at frame %u\n", fromSlot + 1,
                 frame);
+        DumpBlocks(s, frame);
     }
 }
 
@@ -427,6 +462,11 @@ void HandlePacket(Session& s, const Netplay::Address& from, const uint8_t* data,
     }
     if (type == kBye) {
         RT_LOGF(RT_TAG_RUNTIME, "netplay: player %u left\n", fromSlot + 1);
+        // The game cannot go on without them: the "lost the connection" screen at once, not after twelve silent seconds.
+        if (s.lostSlot < 0) {
+            s.lostSlot = fromSlot;
+        }
+        s.inputArrived.notify_all();
         return;
     }
     if (type != kInput) {
@@ -474,6 +514,7 @@ void HandlePacket(Session& s, const Netplay::Address& from, const uint8_t* data,
     if (!s.IsHost() && reportedDesync != 0 && s.desyncFrame == 0) {
         s.desyncFrame = reportedDesync;
         RT_LOGF(RT_TAG_RUNTIME, "netplay: DESYNC reported by the host at frame %u\n", reportedDesync);
+        DumpBlocks(s, reportedDesync);
     }
     remote.theirTimeMs = theirTime;
     remote.theirTimeAt = Clock::now();
@@ -536,20 +577,86 @@ void NetworkThread(Session* s) {
     }
 }
 
-// XXH3 of slice `frame % kHashSlices` of MEM1 + the 64 MiB of MEM2 the game uses.
-uint64_t HashSlice(uint32_t frame) {
+// Guest memory the GPU wrote (EFB copies read back into RAM: a screen capture, say). Pixels differ from one graphics card
+// to the next, so they are left out of the fingerprint. aurora reports each landing through NoteGpuWrite; the ranges are
+// kept sorted and merged, [begin, end) in guest addresses. Probe-sized copies are ignored: their consumers are the game's
+// own logic, which has to agree on every device (so below 256 bytes they still count).
+std::mutex g_gpuMutex;
+std::vector<std::pair<uint32_t, uint32_t>> g_gpuRanges;
+constexpr uint32_t kMinGpuRange = 256;
+constexpr size_t kMaxGpuRanges = 128;
+
+void AddGpuRange(uint32_t begin, uint32_t end) {
+    std::lock_guard<std::mutex> lock(g_gpuMutex);
+    g_gpuRanges.emplace_back(begin, end);
+    std::sort(g_gpuRanges.begin(), g_gpuRanges.end());
+    std::vector<std::pair<uint32_t, uint32_t>> merged;
+    for (const auto& range : g_gpuRanges) {
+        if (!merged.empty() && range.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, range.second);
+        } else {
+            merged.push_back(range);
+        }
+    }
+    while (merged.size() > kMaxGpuRanges) {  // keep the biggest
+        auto smallest = std::min_element(merged.begin(), merged.end(), [](const auto& a, const auto& b) {
+            return a.second - a.first < b.second - b.first;
+        });
+        merged.erase(smallest);
+    }
+    g_gpuRanges = std::move(merged);
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> GpuRanges() {
+    std::lock_guard<std::mutex> lock(g_gpuMutex);
+    return g_gpuRanges;
+}
+
+// XXH3 of slice `frame % kHashSlices` of MEM1 + the 64 MiB of MEM2 the game uses + Classic co-op's extra heap.
+uint64_t HashSlice(uint32_t frame, std::vector<BlockHash>* blocks) {
     constexpr uint64_t kMem1 = 24ull << 20;
-    constexpr uint64_t kTotal = kMem1 + (64ull << 20);
+    constexpr uint64_t kMem2 = 64ull << 20;
+    // hle/classic_coop.cpp: kHeapAddress and kHeapRegionSize (the extra fighter heap and Kirby's extra copy pool).
+    constexpr uint32_t kCoopHeap = 0x94C00000u;
+    constexpr uint64_t kCoopHeapSize = 0x00900000u;
+    constexpr uint64_t kTotal = kMem1 + kMem2 + kCoopHeapSize;
     constexpr uint64_t kSlice = kTotal / kHashSlices;
     const uint64_t begin = (frame % kHashSlices) * kSlice;
     const uint64_t end = begin + kSlice;
     XXH3_state_t* state = XXH3_createState();
     XXH3_64bits_reset(state);
-    const auto add = [&](uint32_t base, uint64_t from, uint64_t to) {
+    if (blocks != nullptr) {
+        blocks->clear();
+    }
+    const auto addRaw = [&](uint32_t base, uint64_t from, uint64_t to) {
         if (from < to && Memory::Contains(base + static_cast<uint32_t>(from), static_cast<size_t>(to - from))) {
-            XXH3_64bits_update(state, Memory::GetPointer(base + static_cast<uint32_t>(from), static_cast<size_t>(to - from)),
-                               static_cast<size_t>(to - from));
+            const uint8_t* bytes = Memory::GetPointer(base + static_cast<uint32_t>(from), static_cast<size_t>(to - from));
+            XXH3_64bits_update(state, bytes, static_cast<size_t>(to - from));
+            if (blocks != nullptr) {
+                // The same bytes again, a 4 KiB block (by guest address) at a time.
+                for (uint64_t at = from; at < to;) {
+                    const uint64_t next = std::min<uint64_t>(to, (at & ~0xFFFull) + 0x1000);
+                    blocks->push_back({base + static_cast<uint32_t>(at),
+                                       static_cast<uint32_t>(XXH3_64bits(bytes + (at - from), static_cast<size_t>(next - at)))});
+                    at = next;
+                }
+            }
         }
+    };
+    // [from, to) of the bank at `base`, less what the GPU wrote.
+    const std::vector<std::pair<uint32_t, uint32_t>> gpu = GpuRanges();
+    const auto add = [&](uint32_t base, uint64_t from, uint64_t to) {
+        uint64_t at = from;
+        for (const auto& range : gpu) {
+            const uint64_t rangeBegin = range.first > base ? range.first - base : 0;
+            const uint64_t rangeEnd = range.second > base ? range.second - base : 0;
+            if (rangeEnd <= at || rangeBegin >= to) {
+                continue;
+            }
+            addRaw(base, at, std::min(rangeBegin, to));
+            at = std::max(at, rangeEnd);
+        }
+        addRaw(base, at, to);
     };
     // Brawl's 0x804951C0..0x80495380 (0x1C0 bytes of .bss, audio-level-like values) rounds differently on Windows
     // and Linux while every other byte of a match stays equal (tested 700 frames in), so the check skips it.
@@ -557,7 +664,9 @@ uint64_t HashSlice(uint32_t frame) {
     const uint64_t mem1From = std::min(begin, kMem1), mem1To = std::min(end, kMem1);
     add(0x80000000u, mem1From, std::min(mem1To, std::max(mem1From, kSkipFrom)));
     add(0x80000000u, std::max(mem1From, kSkipTo), mem1To);
-    add(0x90000000u, std::max(begin, kMem1) - kMem1, std::max(end, kMem1) - kMem1);
+    add(0x90000000u, std::min(std::max(begin, kMem1) - kMem1, kMem2), std::min(std::max(end, kMem1) - kMem1, kMem2));
+    constexpr uint64_t kCoopStart = kMem1 + kMem2;
+    add(kCoopHeap, std::max(begin, kCoopStart) - kCoopStart, std::max(end, kCoopStart) - kCoopStart);
     const uint64_t hash = XXH3_64bits_digest(state);
     XXH3_freeState(state);
     return hash;
@@ -635,7 +744,9 @@ void FrameSource(uint32_t retrace, FrameInput::Frame& frame) {
 
     // This frame's memory, as every device sees it at this same point.
     AxDspHle::JoinMixWorker();
-    const uint64_t hash = HashSlice(retrace);
+    static const bool dumpBlocks = RuntimeConfigFile::NetplayDesyncDump();
+    std::vector<BlockHash> blocks;
+    const uint64_t hash = HashSlice(retrace, dumpBlocks ? &blocks : nullptr);
 
     // This device's player: its controller in port 1 (or its first Wii Remote), as that player's port.
     const FrameInput::Frame local = FrameInput::SampleLocal();
@@ -656,8 +767,13 @@ void FrameSource(uint32_t retrace, FrameInput::Frame& frame) {
     std::unique_lock<std::mutex> lock(s.mutex);
     s.frame = retrace;
     s.hashes[retrace % kRing] = hash;
+    s.blocks[retrace % kRing] = std::move(blocks);
     s.hashFrames[retrace % kRing] = retrace;
     s.latestHashFrame = retrace;
+    if (s.desyncFrame != 0 && retrace > s.desyncFrame && (retrace - s.desyncFrame) % kHashSlices == 0 &&
+        retrace - s.desyncFrame <= 2 * kHashSlices) {
+        DumpBlocks(s, retrace);  // the same slice again: a block that differs again is no one-off
+    }
     SlotState& own = s.slots[s.config.localSlot];
     if (own.contiguous == kNone) {
         own.contiguous = s.config.inputDelay - 1;  // frames below the delay are implicit
@@ -834,6 +950,7 @@ bool Start(const Config& config) {
     FrameInput::SetSource(&FrameSource);
     s->thread = std::thread(NetworkThread, s);
     g_active.store(true, std::memory_order_release);
+    std::atexit([] { Leave(); });  // closing the window tells the others too
     RT_LOGF(RT_TAG_RUNTIME,
             "netplay: session %llu, player %u of %u, input delay %u frames, UDP port %u%s%s\n",
             static_cast<unsigned long long>(config.sessionId), config.localSlot + 1, config.playerCount,
@@ -844,6 +961,44 @@ bool Start(const Config& config) {
 
 bool Active() {
     return g_active.load(std::memory_order_acquire);
+}
+
+void Leave() {
+    static std::atomic<bool> sent{false};
+    if (!Active() || sent.exchange(true)) {
+        return;
+    }
+    Session& s = *g_session;
+    const bool locked = s.mutex.try_lock();  // the game thread may be inside a wait: the addresses do not change
+    for (int slot = 0; slot < s.config.playerCount; ++slot) {
+        if (slot == s.config.localSlot) {
+            continue;
+        }
+        Netplay::Address to = s.remotes[slot].address;
+        if (!to.Valid() && !s.IsHost()) {
+            to = s.hostAddress;
+        }
+        if (!to.Valid()) {
+            continue;
+        }
+        Writer w;
+        WriteHeader(w, s, kBye);
+        for (int copy = 0; copy < 3; ++copy) {  // a datagram can be lost
+            s.socket.SendTo(to, w.data, w.size);
+        }
+    }
+    if (locked) {
+        s.mutex.unlock();
+    }
+}
+
+void NoteGpuWrite(uint32_t address, uint32_t size) {
+    if (address >= 0xC0000000u) {
+        address -= 0x40000000u;  // the uncached aliases (0xC.., 0xD..) of the cached banks the fingerprint reads
+    }
+    if (size >= kMinGpuRange && g_active.load(std::memory_order_acquire) && address + static_cast<uint64_t>(size) <= 0xFFFFFFFFull) {
+        AddGpuRange(address, address + size);
+    }
 }
 
 void SetStallHandler(StallHandler handler) {

@@ -13,6 +13,7 @@
 // up on its next frame. Never in online play (every player must run the same game).
 
 #include "gecko.h"
+#include "classic_coop_rules.h"
 
 #include "abi_bridge.h"
 #include "det_clock.h"
@@ -287,6 +288,21 @@ void BrawlModulesRecordBootPatches();  // hle/brawl_modules.cpp
 
 namespace Gecko {
 
+// Added to every build's identity, so a game without this Classic co-op, or with another version of it, is refused at
+// the join. Raise the number whenever a change makes the game behave differently. The whole identity has to stay
+// within the 63 bytes the lobby sends.
+// It also carries the rules version and the game language, which change what the game does.
+std::string ClassicCoopTag() {
+    char tag[32];
+    std::snprintf(tag, sizeof(tag), " cc1.r%d.l%u", ClassicCoop::kRulesVersion, RuntimeConfigFile::Language());
+    return tag;
+}
+
+bool VanillaBuild() {
+    static const bool vanilla = !FindCodes().has_value();
+    return vanilla;
+}
+
 const std::string& SetupProblem() {
     static const bool searched = (FindCodes(), true);
     (void)searched;
@@ -296,12 +312,13 @@ const std::string& SetupProblem() {
 std::string BuildIdentity() {
     static const std::string identity = [] {
         const auto codesPath = FindCodes();
-        if (!codesPath) return std::string("vanilla");
+        if (!codesPath) return std::string("vanilla") + ClassicCoopTag();
         std::ifstream in(*codesPath, std::ios::binary);
         const std::vector<uint8_t> codes((std::istreambuf_iterator<char>(in)), {});
         char hash[24];
         std::snprintf(hash, sizeof(hash), " %016llx", static_cast<unsigned long long>(XXH3_64bits(codes.data(), codes.size())));
-        return std::string(reinterpret_cast<const char*>(codesPath->parent_path().filename().u8string().c_str())).substr(0, 40) + hash;
+        return std::string(reinterpret_cast<const char*>(codesPath->parent_path().filename().u8string().c_str())).substr(0, 25) + hash +
+               ClassicCoopTag();
     }();
     return identity;
 }

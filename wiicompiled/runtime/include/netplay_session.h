@@ -37,6 +37,12 @@ bool LoadConfigFromEnvironment(Config& out);
 // before the guest starts.
 bool Start(const Config& config);
 bool Active();
+// aurora wrote `size` bytes of guest RAM at `address` (an EFB copy read back from the GPU): a device's graphics card decides
+// those bytes, so the memory fingerprint leaves them out.
+void NoteGpuWrite(uint32_t address, uint32_t size);
+// Tells the other devices this one is leaving, so they stop waiting for it at once instead of after twelve silent seconds.
+// Runs by itself when the process exits normally; call it before a restart that skips that.
+void Leave();
 
 struct Status {
     bool active = false;

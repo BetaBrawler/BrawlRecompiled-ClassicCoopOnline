@@ -807,7 +807,7 @@ void MemberPacketLocked(State& s, const Netplay::Address& from, uint8_t type, ui
             s.phase = Phase::Failed;
             s.message = result == 1   ? "That room is full."
                         : result == 3 ? "That room plays a different build. Pick the same one (vanilla or the same mod) "
-                                        "in the launcher's Mods tab."
+                                        "in the launcher's Mods tab, with the same Classic co-op version and the same game language."
                                       : "That room has already started.";
             return;
         }
@@ -1276,7 +1276,8 @@ void Start() {
     plan.players = static_cast<uint8_t>(1 + s.members.size());
     plan.localSlot = 0;
     // Enough frames of input delay to cover half a round trip (clients' input goes through the host).
-    plan.inputDelay = std::clamp<uint32_t>((worstRtt / 2 + 12 + 16) / 17, 2, 8);
+    // ... and never fewer than [netplay] min_input_delay (4 by default): Wi-Fi jitter stalls a frame that waits on input.
+    plan.inputDelay = std::clamp<uint32_t>(std::max<uint32_t>((worstRtt / 2 + 12 + 16) / 17, RuntimeConfigFile::NetplayMinInputDelay()), 2, 8);
     plan.saveFile = s.saveFile;
     plan.names = {Netplay::DeviceName()};
     for (const auto& m : s.members) {

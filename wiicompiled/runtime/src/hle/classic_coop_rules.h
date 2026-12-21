@@ -18,6 +18,10 @@
 
 namespace ClassicCoop {
 
+// Raise whenever a change to the co-op rules or to classic_coop.cpp makes the game behave differently: online, a device
+// with another number is refused at the join (Gecko::BuildIdentity).
+constexpr int kRulesVersion = 2;
+
 // gmGlobalModeMelee
 constexpr uint32_t kGameModeByte = 0x08;     // bits 0xFC: the game mode
 constexpr uint32_t kPlayerCountByte = 0x09;  // bits 0x1C: number of players
@@ -34,13 +38,26 @@ constexpr uint32_t kModeBytes = kSlotBase + kSlotCount * kSlotSize;
 constexpr uint32_t kCorpsFirstSlot = 0x00;   // the game sets 1; the enemies take the slots from here on
 constexpr uint32_t kCorpsAtOnce = 0x02;
 constexpr uint32_t kCorpsTotal = 0x03;
+constexpr uint32_t kCorpsMembers = 0x01;     // how many the list below holds
 constexpr uint32_t kCorpsCharacter = 0x24;   // of the first member; a Classic team is all one fighter
-constexpr uint32_t kCorpsBytes = 0x38;
+constexpr uint32_t kCorpsMember = 0x14;      // one list entry: +0 fighter, +1 costume color
+constexpr uint32_t kCorpsColor = 0x01;       // within an entry
+constexpr int kCorpsMaxMembers = 30;         // Classic lists 10
+constexpr uint32_t kCorpsBytes = kCorpsCharacter + kCorpsMaxMembers * kCorpsMember;
+
+// The match-end results (sora_melee 0x80955808), one record per player number; the game reads player 1's lives for
+// the next stage from there.
+constexpr uint32_t kResultFirst = 0x24;
+constexpr uint32_t kResultBytes = 0x2AC;
+constexpr uint32_t kResultState = 0x01;      // 3: no fighter
+constexpr uint32_t kResultStocks = 0x0A;     // lives left
+constexpr int kResultPlayers = 4;
 
 // gmPlayerInitData
 constexpr uint32_t kCharacter = 0x00;
 constexpr uint32_t kState = 0x01;
 constexpr uint32_t kPlayerId = 0x02;
+constexpr uint32_t kPlayerNumber = 0x03;
 constexpr uint32_t kStock = 0x04;
 constexpr uint32_t kColorFile = 0x05;
 constexpr uint32_t kColor = 0x06;
@@ -88,6 +105,7 @@ struct Config {
     int hudColor = kHudBlue;  // the partner's damage panel
     int color = -1;        // costume chosen on the character select screen, or -1: the first free one
     int nameTag = -1;      // a human partner's name tag from that screen, or -1: the game's default
+    int stocks = 0;        // lives carried over from the last stage, or 0: as many as player 1
 };
 
 // The game's CPU level table (main.dol 0x8042B858): level 1..9 -> cpuRank 0..100.
@@ -252,7 +270,7 @@ struct CssPick {
 };
 
 inline bool Playable(int kind) {
-    if (kind == kPokemonTrainer) return true;
+    if (kind == kPokemonTrainer || kind == 0x1F || kind == 0x21) return true;   // the Trainer, whichever Pokemon leads
     for (const FighterName& f : kFighters) {
         if (f.kind == kind) return true;
     }
@@ -303,6 +321,30 @@ inline void PresetPanel(uint8_t* sel, const Config& config, uint8_t selectKind) 
     record[kSelNameTag] = static_cast<uint8_t>(config.nameTag < 0 ? kNoNameTag : config.nameTag);
 }
 
+// The solo menu's line for Classic Mode ends "... It's that simple. (1 player)". The loaded copy is changed to a line
+// of the same length, so the offsets of the message file stay as they are.
+inline constexpr const char kSoloTextOld[] = "It's that simple. (1 player)";
+inline constexpr const char kSoloTextNew[] = "That's simple. (1-2 players)";
+static_assert(sizeof(kSoloTextOld) == sizeof(kSoloTextNew), "the new line must have the length of the old one");
+inline constexpr const char kSoloTextBefore[] = "Defeat foes to advance! ";
+
+// The text as the file keeps it: one byte a letter, or two (the high byte 0) for 16-bit text.
+inline std::vector<uint8_t> SoloText(const char* text, bool wide) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; text[i] != 0; ++i) {
+        if (wide) out.push_back(0);
+        out.push_back(static_cast<uint8_t>(text[i]));
+    }
+    return out;
+}
+
+// Whether the text at `at` in `bytes` is the one in the solo menu: the sentence before it is the one for Classic Mode.
+inline bool IsSoloMenuText(const uint8_t* bytes, size_t size, size_t at, bool wide) {
+    const std::vector<uint8_t> before = SoloText(kSoloTextBefore, wide);
+    if (at < before.size() || at > size) return false;
+    return std::memcmp(bytes + at - before.size(), before.data(), before.size()) == 0;
+}
+
 // The second controller: port 2, or port 1 when player 1 holds port 2. `connected(port)` is asked from 0.
 template <typename Connected>
 int SecondController(int first, Connected&& connected) {
@@ -335,7 +377,7 @@ inline int Family(int kind) {
 // Kirby and Pokemon Trainer carve extra memory areas out of their slot, which only slots 0..3 have names for.
 inline bool NeedsSubHeaps(int kind) { return Family(kind) == kKirby || Family(kind) == 0x1D; }
 
-enum class Verdict { Join, Disabled, NotAPlayerMatch, BreakTheTargets, TooManyFighters, NoEnemies };
+enum class Verdict { Join, Disabled, NotAPlayerMatch, BreakTheTargets, TooManyFighters, NoEnemies, SlotTaken };
 
 // What to do with the stage the game has just set up.
 struct Plan {
@@ -345,22 +387,6 @@ struct Plan {
     int fighter = kLuigi;  // the partner's: the configured one unless the stage cannot take it
     int fighters() const { return 2 + enemies; }
 };
-
-// The partner's fighter: the configured one, except on a team stage, where it must differ from the team (the game could
-// not tell their costumes apart) and, against a Kirby team, must leave its slot's extra memory areas to the fifth slot.
-inline int ChooseFighter(int configured, int player, const std::vector<int>& enemyKinds, bool teamStage) {
-    if (!teamStage) return configured;
-    std::vector<int> candidates = {configured, player};
-    candidates.insert(candidates.end(), enemyKinds.begin(), enemyKinds.end());
-    candidates.push_back(kMario);
-    candidates.push_back(kLuigi);
-    const int team = Family(enemyKinds.front());
-    for (const int kind : candidates) {
-        if (Family(kind) == team || (team == kKirby && NeedsSubHeaps(kind))) continue;
-        return kind;
-    }
-    return configured;
-}
 
 // How many fighter code modules these fighters need between them.
 inline int FamilyCount(std::vector<int> kinds) {
@@ -402,7 +428,7 @@ inline Plan MakePlan(const uint8_t* mode, const uint8_t* corps, const Config& co
     plan.verdict = Verdict::TooManyFighters;
     if (plan.enemies > kMaxEnemies) return plan;
     plan.verdict = Verdict::Join;
-    plan.fighter = ChooseFighter(config.fighter, Slot(mode, 0)[kCharacter], enemyKinds, plan.teamStage);
+    plan.fighter = config.fighter;
     return plan;
 }
 
@@ -428,15 +454,16 @@ inline void FillPartner(uint8_t* mode, int index, const Config& config, int figh
     partner[kCharacter] = static_cast<uint8_t>(fighter);
     partner[kState] = config.human ? kStateHuman : kStateCpu;
     partner[kPlayerId] = static_cast<uint8_t>(index);
-    partner[kStock] = player[kStock];
+    partner[kStock] = config.stocks > 0 ? static_cast<uint8_t>(config.stocks) : player[kStock];
     partner[kColorFile] = 0;
     partner[kColor] = 0;
     partner[kStartPoint] = 1;
     partner[kTeam] = kPlayerTeam;
     partner[kSlotIndex] = static_cast<uint8_t>(index);
     if (config.human) {
-        int controller = config.port - 1;
-        if (controller == player[kController]) controller = player[kController] == 1 ? 0 : 1;
+        // The game stores a controller as its port number + 1 (0 = none), here and in the select screen's records.
+        int controller = config.port;
+        if (controller == player[kController]) controller = player[kController] == 2 ? 1 : 2;
         partner[kController] = static_cast<uint8_t>(controller);
         if (config.nameTag >= 0) partner[kNameTag] = static_cast<uint8_t>(config.nameTag);
     } else {
@@ -445,6 +472,20 @@ inline void FillPartner(uint8_t* mode, int index, const Config& config, int figh
         partner[kFlags1C] |= 0x20;  // as the game's own CPU allies
         partner[kCpuRank] = CpuRankForLevel(config.cpuLevel);
     }
+}
+
+// The fighter a team stage's enemies play. The partner always keeps the chosen one, so this differs from the game's
+// `team` in one case only: Team Kirby with player 1 and the partner both Kirby or Pokemon Trainer. All five would need
+// extra memory areas and only four slots have names for them, so the team plays Mario.
+inline int TeamFighter(int team, int player, int partner, int fighters) {
+    const bool tooMany = fighters > kFifthSlot && NeedsSubHeaps(team) && NeedsSubHeaps(player) && NeedsSubHeaps(partner);
+    return tooMany ? kMario : team;
+}
+
+// The player slot whose extra memory area names the fifth fighter borrows (or the boss partner, which needs none of
+// them): the partner's, unless the partner uses them itself, then player 1's (TeamFighter sees to it that he does not).
+inline int SubHeapLender(bool boss, int partnerFighter) {
+    return !boss && NeedsSubHeaps(partnerFighter) ? 0 : kPartnerSlot;
 }
 
 // Puts the partner in slot 1 (replacing any built-in allies) and the enemies after it on one opposing team, and
@@ -457,6 +498,12 @@ int Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, 
     std::vector<std::array<uint8_t, kSlotSize>> enemies;
     std::vector<int> from;
     if (plan.teamStage) {
+        const int team = corps[kCorpsCharacter];
+        const int fighter = TeamFighter(team, Slot(mode, 0)[kCharacter], plan.fighter, plan.fighters());
+        if (fighter != team) {
+            const int members = std::min<int>(corps[kCorpsMembers], kCorpsMaxMembers);
+            for (int i = 0; i < members; ++i) corps[kCorpsCharacter + i * kCorpsMember] = static_cast<uint8_t>(fighter);
+        }
         for (int i = 1; i <= plan.enemies; ++i) from.push_back(i);
     } else {
         from = EnemySlots(mode);
@@ -509,6 +556,37 @@ int Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, 
     return changed < 0 ? -1 : 2 + changed;
 }
 
+// Break the Targets with a second human. The stage has no enemies, so every slot after player 1 is empty; the partner
+// takes the fourth one, as against the hands, because the bonus scene is set up for one fighter and the loader and
+// heap machinery of the boss (Loaders::Targets, the extra heap) already knows how to bring a second one in. It starts
+// where player 1 does (the stage only has to know one start point). A CPU partner sits this stage out as before.
+inline Plan MakeTargetsPlan(const uint8_t* mode, const Config& config) {
+    Plan plan;
+    plan.fighter = config.fighter;
+    if (!config.enabled) return plan;
+    plan.verdict = Verdict::NotAPlayerMatch;
+    if (Slot(mode, 0)[kState] != kStateHuman) return plan;
+    plan.verdict = Verdict::BreakTheTargets;
+    const uint16_t stage = static_cast<uint16_t>((mode[kStageKind] << 8) | mode[kStageKind + 1]);
+    if (stage != kBreakTheTargetsStage || !config.human) return plan;
+    plan.verdict = Verdict::SlotTaken;
+    for (int i = 1; i < kSlotCount; ++i) {
+        if (Slot(mode, i)[kState] != kStateNone) return plan;
+    }
+    plan.verdict = Verdict::Join;
+    return plan;
+}
+
+// `resetSlot` as for Join. The partner is on player 1's team (friendly fire off), and both start at the same point.
+template <typename ResetSlot>
+void JoinTargets(uint8_t* mode, const Config& config, const Plan& plan, ResetSlot&& resetSlot) {
+    const int count = std::max(1, (mode[kPlayerCountByte] >> 2) & 0x07);
+    resetSlot(kBossPartnerSlot);
+    FillPartner(mode, kBossPartnerSlot, config, plan.fighter);
+    Slot(mode, kBossPartnerSlot)[kStartPoint] = 0;
+    SetCoopRules(mode, count + 1);
+}
+
 // The final boss. The hands are not fighters to the game (their slots are marked empty, but the game reads the hands
 // themselves from slots 2 and 3 for their health panels), so the partner takes the unused fourth slot and only the
 // team rules change. The boss scene has fighter memory for two players, hence Loaders::Boss and the extra heap.
@@ -549,7 +627,43 @@ struct PadState {
 };
 
 constexpr uint32_t kPadAttack = 1u << 0;
+constexpr uint32_t kPadSpecial = 1u << 1;
 constexpr uint32_t kPadJump = 1u << 2;
+constexpr uint32_t kPadShield = 1u << 3;  // (grab is attack and shield together)
+
+// Grab escape. The statuses a fighter is in while held: the fighters' grab (pulled, held, pummelled) and the hands'.
+constexpr uint32_t kStatusCapturePulled = 0x73;
+constexpr uint32_t kStatusCaptureWait = 0x74;
+constexpr uint32_t kStatusCaptureDamage = 0x75;
+constexpr uint32_t kStatusCaptureHand = 0xFA;
+
+inline bool IsGrabStatus(uint32_t status) {
+    return status == kStatusCapturePulled || status == kStatusCaptureWait || status == kStatusCaptureDamage ||
+           status == kStatusCaptureHand;
+}
+
+// Frames between two presses: 2 (30 presses a second) from level 8, 3 from level 5, 4 below.
+inline uint32_t MashPeriod(int level) { return level >= 8 ? 2u : level >= 5 ? 3u : 4u; }
+
+// The controls of the n-th frame (from 0) of being held: a press of attack and of special in turn, each with a flick
+// of the stick, then neutral for the rest of the period, which is what makes the presses and flicks new each time. The
+// flicks go right, left, up and down in turn. Below level 5 a press in four is left out.
+inline PadState MashPad(uint32_t frame, int level) {
+    const uint32_t period = MashPeriod(level);
+    PadState pad;
+    pad.drive = true;
+    if (frame % period != 0) return pad;
+    const uint32_t press = frame / period;
+    if (level < 5 && (press * 2654435761u >> 28) % 4 == 3) return pad;
+    pad.buttons = press % 2 == 0 ? kPadAttack : kPadSpecial;
+    switch ((press / 2) % 4) {
+        case 0: pad.x = 1.0f; break;
+        case 1: pad.x = -1.0f; break;
+        case 2: pad.y = 1.0f; break;
+        default: pad.y = -1.0f; break;
+    }
+    return pad;
+}
 constexpr float kStageEdge = 85.0f;   // Final Destination's floor, roughly
 constexpr float kStageFloor = -8.0f;  // below this the partner is off the stage
 constexpr float kChaseLimit = 70.0f;  // never chase closer to an edge than this
@@ -595,10 +709,211 @@ inline PadState FightHand(Point self, Point hand, uint32_t frame, int level) {
     return pad;
 }
 
+// ---- Olimar against the hands ----------------------------------------------------------------------------------
+
+constexpr int kPikminWanted = 3;  // fewer than this and he plucks more
+
+// The length of the game's soArrayList, from the word after its vtable pointer (soArrayList::size).
+inline int SoListSize(uint32_t word) {
+    const uint32_t turned = (word << 15) | (word >> 17);
+    return static_cast<int32_t>(turned & 0xFC000000u) >> 27;
+}
+
+constexpr int kPluckBurst = 3;            // never more plucks in a row than this
+constexpr uint32_t kPluckCycle = 30u;     // one pluck's animation, and a little
+constexpr uint32_t kPluckRest = 600u;     // frames of fighting before the next burst
+
+struct PluckState {
+    bool plucking = false;
+    uint32_t timer = 0;      // frames into the burst
+    uint32_t restUntil = 0;  // the fight's frame from which he may pluck again
+};
+
+// Olimar's Pikmin moves, on top of FightHand: a short burst of Neutral B (pluck) when short of Pikmin, then at least
+// kPluckRest frames of fighting, with now and then Side B (throw). `pikmin` is how many he has out, or -1 when that
+// cannot be read. drive false: no special move this frame, FightHand's controls stand.
+inline PadState OlimarSpecials(PluckState& state, Point self, Point hand, uint32_t frame, int pikmin, bool grounded) {
+    PadState pad;
+    if (!(std::fabs(self.x) <= kStageEdge && self.y >= kStageFloor)) return pad;
+    if (!(std::isfinite(hand.x) && std::isfinite(hand.y))) return pad;
+    if (!state.plucking && grounded && frame >= state.restUntil && pikmin < kPikminWanted) {
+        state.plucking = true;
+        state.timer = 0;
+    }
+    if (state.plucking) {
+        const bool between = state.timer % kPluckCycle == 0;
+        if ((between && state.timer > 0 && pikmin >= kPikminWanted) ||
+            state.timer >= static_cast<uint32_t>(kPluckBurst) * kPluckCycle) {
+            state.plucking = false;
+            state.restUntil = frame + kPluckRest;
+        } else if (grounded) {
+            pad.drive = true;  // stand still, B once per cycle
+            if (state.timer % kPluckCycle < 3u) pad.buttons = kPadSpecial;
+            ++state.timer;
+            return pad;
+        }
+    }
+    if (pikmin == 0) return pad;
+    const float dx = hand.x - self.x;
+    const float dy = hand.y - self.y;
+    const uint32_t t = frame % 100u;
+    if (t < 4u && std::fabs(dx) < 55.0f && dy > -20.0f && dy < 45.0f) {
+        pad.drive = true;  // the stick snaps to the side as B goes down
+        pad.x = dx >= 0 ? 1.0f : -1.0f;
+        if (t >= 1u) pad.buttons = kPadSpecial;
+    }
+    return pad;
+}
+
+// ---- Defence --------------------------------------------------------------------------------------------------
+
+// The nearest danger to the partner this frame.
+struct Threat {
+    float frames = -1;    // until it connects; below 0: none
+    bool hitbox = false;  // a shield stops it; false: a hand closing in, which may be about to grab
+    float x = 0;          // where it is
+};
+
+constexpr float kBodyRadius = 6.0f;  // the partner, as a circle
+
+// Frames until a circle of `reach` around `threat`, moving at `velocity` relative to `self`, touches the partner;
+// -1 if it is not coming.
+inline float FramesToContact(Point self, Point threat, Point velocity, float reach) {
+    const float dx = self.x - threat.x;
+    const float dy = self.y - threat.y;
+    const float distance = std::sqrt(dx * dx + dy * dy);
+    if (!std::isfinite(distance)) return -1;
+    const float gap = distance - reach - kBodyRadius;
+    if (gap <= 0) return 0;
+    const float closing = (velocity.x * dx + velocity.y * dy) / distance;
+    return closing > 0.2f ? gap / closing : -1;
+}
+
+// How often (percent) a CPU of this level reacts to a danger at all.
+inline int ReactionChance(int level) {
+    constexpr int kChance[9] = {8, 12, 18, 25, 35, 48, 72, 85, 95};
+    return kChance[std::clamp(level, 1, 9) - 1];
+}
+
+// How many frames ahead of the hit it presses. 7 and up wait for the Powershield window; lower levels press early and
+// merely block.
+inline float ReactionLead(int level) {
+    if (level >= 9) return 2.0f;
+    if (level >= 7) return 3.0f;
+    return 8.0f;
+}
+
+enum class Defence { None, Shield, SpotDodge, Roll, AirDodge };
+
+// What the partner is doing to defend itself, from frame to frame.
+struct Defender {
+    Defence action = Defence::None;
+    int age = 0;
+    int quiet = 0;       // frames of shielding with nothing close
+    int cooldown = 0;
+    bool passed = false;  // the current danger has had its answer; not asked again until it is gone
+    float away = 1.0f;    // which way a roll goes
+};
+
+// One frame of defence against the hands. drive true: these are the partner's controls (Shield is a new press on the
+// first frame). One danger is answered once: a hitbox that stays out does not keep the shield up. `random` is any
+// well-mixed number.
+inline PadState Defend(Defender& d, const Threat& threat, Point self, int level, bool grounded, uint32_t random) {
+    PadState pad;
+    const bool danger = threat.frames >= 0 && threat.frames <= ReactionLead(level);
+    if (d.action == Defence::None) {
+        if (d.cooldown > 0) {
+            --d.cooldown;
+            return pad;
+        }
+        if (!danger) {
+            if (threat.frames < 0) d.passed = false;
+            return pad;
+        }
+        if (d.passed) return pad;
+        if (static_cast<int>(random % 100u) >= ReactionChance(level)) {
+            d.passed = true;
+            return pad;
+        }
+        if (!grounded) {
+            d.action = Defence::AirDodge;
+        } else if (threat.hitbox) {
+            d.action = Defence::Shield;
+        } else {
+            d.action = (random >> 8) & 1u ? Defence::Roll : Defence::SpotDodge;
+            d.away = self.x > 45.0f ? -1.0f : self.x < -45.0f ? 1.0f : threat.x >= self.x ? -1.0f : 1.0f;
+        }
+        d.age = 0;
+        d.quiet = 0;
+    }
+
+    pad.drive = true;
+    pad.buttons = kPadShield;
+    bool done = false;
+    int cooldown = 0;
+    switch (d.action) {
+    case Defence::Shield:
+        d.quiet = threat.frames >= 0 && threat.frames <= 8.0f ? 0 : d.quiet + 1;
+        done = d.age >= 30 || d.quiet >= 5 || !grounded;
+        cooldown = 8;
+        break;
+    case Defence::SpotDodge:
+        if (d.age >= 1) pad.y = -1.0f;  // shield first, then the stick flicks
+        done = d.age >= 3;
+        cooldown = 30;
+        break;
+    case Defence::Roll:
+        if (d.age >= 1) pad.x = d.away;
+        done = d.age >= 3;
+        cooldown = 35;
+        break;
+    case Defence::AirDodge:
+        done = d.age >= 1;
+        cooldown = 45;
+        break;
+    case Defence::None: break;
+    }
+    ++d.age;
+    if (done) {
+        d.action = Defence::None;
+        d.cooldown = cooldown;
+        d.passed = true;
+    }
+    return pad;
+}
+
+// How long each move takes to put out its first hitbox, learned by watching: a key names the attacker and the move.
+struct OnsetTable {
+    static constexpr int kSize = 192;
+    uint32_t keys[kSize] = {};
+    uint8_t frames[kSize] = {};
+    int next = 0;
+
+    int Find(uint32_t key) const {
+        for (int i = 0; i < kSize; ++i) {
+            if (keys[i] == key) return frames[i];
+        }
+        return -1;
+    }
+    // Keeps the earliest seen. A key of 0 is an empty entry and is never learned.
+    void Learn(uint32_t key, int after) {
+        if (key == 0 || after < 1 || after > 90) return;
+        for (int i = 0; i < kSize; ++i) {
+            if (keys[i] != key) continue;
+            if (after < frames[i]) frames[i] = static_cast<uint8_t>(after);
+            return;
+        }
+        keys[next] = key;
+        frames[next] = static_cast<uint8_t>(after);
+        next = (next + 1) % kSize;
+    }
+};
+
 // The match in the game's memory, as far as the later hooks need to recognise it.
 struct Match {
     bool active = false;   // the partner is in it
     bool boss = false;
+    bool targets = false;  // Break the Targets, with a second human
     bool teamStage = false;
     int fighters = 0;      // on screen at once
     int partnerSlot = kPartnerSlot;
@@ -623,7 +938,7 @@ inline bool IsMatch(const uint8_t* mode, const Match& match) {
 // The game chooses which player loaders to create before each match: players 1..4 for a Classic stage, and only
 // players 1 and 2 for the final boss. `mask` has one bit per player; `added` remembers which bit is ours, to take it
 // out again afterwards (the game carries the mask over from one scene to the next).
-enum class Loaders { Vanilla, Boss, Five };
+enum class Loaders { Vanilla, Boss, Five, Targets };
 
 inline uint32_t LoaderMask(uint32_t mask, Loaders wanted, uint32_t& added) {
     constexpr uint32_t kFirstFour = 0x0Fu;
@@ -631,6 +946,16 @@ inline uint32_t LoaderMask(uint32_t mask, Loaders wanted, uint32_t& added) {
     constexpr uint32_t kBossMask = 0x03u;  // what the game asks for before the hands
     constexpr uint32_t kBossBit = 1u << kBossPartnerSlot;
     constexpr uint32_t kFifthBit = 1u << kFifthSlot;
+    constexpr uint32_t kTargetsMark = 0x100u;  // in `added`: the fourth player's bit is ours, for Break the Targets
+    if (wanted == Loaders::Targets) {
+        // The scene asks for player 1 alone (nothing in bits 1..3): add the fourth player's loader.
+        if ((mask & kFirstFour) == 0x01u) {
+            added |= kTargetsMark;
+            mask |= kBossBit;
+        }
+        return mask;
+    }
+    if ((added & kTargetsMark) != 0 && (mask & kFirstFour) == (0x01u | kBossBit)) mask &= ~kBossBit;
     if (wanted == Loaders::Boss) {
         if ((mask & kFirstFour) == kBossMask) {
             added |= kBossBit;
@@ -667,7 +992,7 @@ inline bool RestoreTeamPartner(uint8_t* mode, uint8_t* corps, const uint8_t* sav
     if (mode[kCorpsKind] != kCorpsStream || Slot(mode, 1)[kState] != kStateNone) return false;
     uint8_t* partner = Slot(mode, 1);
     std::memcpy(partner, savedPartner, kSlotSize);
-    partner[kStock] = Slot(mode, 0)[kStock];
+    partner[kStock] = Slot(mode, 0)[kStock];  // a Continue: everyone starts over
     for (int i = 2; i < fighters; ++i) Slot(mode, i)[kState] = kStateNone;
     corps[kCorpsFirstSlot] = 2;
     SetCoopRules(mode, fighters);
@@ -690,7 +1015,7 @@ inline int PickColor(const uint8_t* mode, int fighter, int colors, int preferred
 
 // Every enemy wearing player 1's or the partner's costume changes to one that nobody of its character wears.
 // `colorsOf(fighter)` is the number of colors, `colorFileOf(fighter, color)` the file a color loads. Returns how many
-// enemies changed. A team stage's waves are not in these slots yet, and its partner is never the team's fighter.
+// enemies changed. A team stage's waves are not in these slots yet: see MoveWaveColors.
 template <typename ColorsOf, typename ColorFileOf>
 int MoveDuplicateColors(uint8_t* mode, int partnerSlot, ColorsOf&& colorsOf, ColorFileOf&& colorFileOf) {
     const auto wears = [&](int i, int fighter, int color) {
@@ -716,5 +1041,34 @@ int MoveDuplicateColors(uint8_t* mode, int partnerSlot, ColorsOf&& colorsOf, Col
     }
     return moved;
 }
+
+// A team stage's waves take their costumes from the corps list. The game already leaves out player 1's when the team
+// plays his fighter; do the same for the partner's, dealing the other colors out in turn as the game does. Returns how
+// many members wore the partner's color.
+template <typename ColorsOf>
+int MoveWaveColors(const uint8_t* mode, uint8_t* corps, int partnerSlot, ColorsOf&& colorsOf) {
+    const uint8_t* player = Slot(mode, 0);
+    const uint8_t* partner = Slot(mode, partnerSlot);
+    const int members = std::min<int>(corps[kCorpsMembers], kCorpsMaxMembers);
+    const int team = corps[kCorpsCharacter];
+    if (partner[kCharacter] != team) return 0;
+    const auto color = [&](int i) -> uint8_t& { return corps[kCorpsCharacter + i * kCorpsMember + kCorpsColor]; };
+    int clashes = 0;
+    for (int i = 0; i < members; ++i) clashes += color(i) == partner[kColor] ? 1 : 0;
+    if (clashes == 0) return 0;
+    std::vector<uint8_t> free;
+    const int colors = colorsOf(team);
+    for (int c = 0; c < colors; ++c) {
+        if (c == partner[kColor] || (player[kCharacter] == team && c == player[kColor])) continue;
+        free.push_back(static_cast<uint8_t>(c));
+    }
+    if (free.empty()) return 0;
+    for (int i = 0; i < members; ++i) color(i) = free[static_cast<size_t>(i) % free.size()];
+    return clashes;
+}
+
+// The lives the partner takes into the next stage: what was left, and one if the partner ran out, so that the
+// partner stays in the run.
+inline int CarriedStocks(int left) { return left < 1 ? 1 : left; }
 
 }  // namespace ClassicCoop

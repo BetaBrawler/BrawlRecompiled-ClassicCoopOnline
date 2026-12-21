@@ -9,6 +9,7 @@
 
 #include "abi_bridge.h"
 #include "memory.h"
+#include "netplay_session.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
@@ -127,6 +128,9 @@ void FillScreenPicture(uint32_t addr, uint32_t length)
             }
         }
     }
+    // The picture is the GPU's frame: its texels differ from one graphics card to the next, so a network game's memory
+    // fingerprint leaves the whole buffer out (wherever the game allocated it this time).
+    NetplaySession::NoteGpuWrite(addr, length);
 }
 
 extern "C" void DCStoreRange_801a165c(uint32_t addr, uint32_t length)
