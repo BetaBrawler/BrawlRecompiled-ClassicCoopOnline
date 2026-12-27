@@ -20,7 +20,7 @@ namespace ClassicCoop {
 
 // Raise whenever a change to the co-op rules or to classic_coop.cpp makes the game behave differently: online, a device
 // with another number is refused at the join (Gecko::BuildIdentity).
-constexpr int kRulesVersion = 2;
+constexpr int kRulesVersion = 8;  // 8: Stage 11 with a CPU ally: all enemies on one team, no friendly fire; 7: Stage 11 keeps all three enemies, shared stocks only with two humans; 6: Stage 11 only: friendly fire between humans, enemy CPUs on two teams against a CPU ally; 5: lives by entry index, Start share, SD tag; 4: shared stocks that work, Start shares one, safety stock, partner name tag; 3: shared stocks
 
 // gmGlobalModeMelee
 constexpr uint32_t kGameModeByte = 0x08;     // bits 0xFC: the game mode
@@ -65,6 +65,9 @@ constexpr uint32_t kController = 0x07;
 constexpr uint32_t kStartPoint = 0x08;
 constexpr uint32_t kTeam = 0x0B;
 constexpr uint32_t kNameTag = 0x18;
+constexpr uint32_t kNameTagText = 0x0C;      // the tag's text, 12 bytes (6 UTF-16 characters), copied from the tag's record
+constexpr uint32_t kProfile = 0x3D;          // the player's menu profile + 1
+constexpr uint32_t kProfileFlags = 0x3E;     // bit 0x40: the profile's name tag is in use
 constexpr uint32_t kFlags1C = 0x1C;          // bit 0x20: the game sets it on a team stage's CPU allies
 constexpr uint32_t kCpuRank = 0x1F;
 constexpr uint32_t kSlotIndex = 0x3F;
@@ -105,6 +108,8 @@ struct Config {
     int hudColor = kHudBlue;  // the partner's damage panel
     int color = -1;        // costume chosen on the character select screen, or -1: the first free one
     int nameTag = -1;      // a human partner's name tag from that screen, or -1: the game's default
+    int profile = 0;       // the human partner's menu profile + 1 from that screen, or 0
+    int profileFlags = 0;  // the byte next to it
     int stocks = 0;        // lives carried over from the last stage, or 0: as many as player 1
 };
 
@@ -267,6 +272,8 @@ struct CssPick {
     int level = 9;       // 1..9
     int controller = 1;  // the human's, from 0
     int nameTag = kNoNameTag;
+    int profile = 0;
+    int profileFlags = 0;
 };
 
 inline bool Playable(int kind) {
@@ -290,6 +297,8 @@ inline CssPick ReadPick(const uint8_t* sel) {
     pick.level = record[kSelLevel] < 9 ? record[kSelLevel] + 1 : 9;
     pick.controller = pick.human ? record[kSelController] - 1 : 1;
     pick.nameTag = record[kSelNameTag];
+    pick.profile = record[kProfile];
+    pick.profileFlags = record[kProfileFlags];
     pick.valid = true;
     return pick;
 }
@@ -303,6 +312,8 @@ inline Config ApplyPick(Config config, const CssPick& pick) {
     if (pick.human) {
         config.port = pick.controller + 1;
         config.nameTag = pick.nameTag;
+        config.profile = pick.profile;
+        config.profileFlags = pick.profileFlags;
     } else {
         config.cpuLevel = pick.level;
     }
@@ -439,9 +450,9 @@ inline void PlaceEnemy(uint8_t* slot, int index) {
     slot[kSlotIndex] = static_cast<uint8_t>(index);
 }
 
-inline void SetCoopRules(uint8_t* mode, int fighters) {
+inline void SetCoopRules(uint8_t* mode, int fighters, bool teamAttack = false) {
     mode[kIsTeams] = 1;
-    mode[kRuleByte] &= static_cast<uint8_t>(~0x01);
+    mode[kRuleByte] = static_cast<uint8_t>(teamAttack ? (mode[kRuleByte] | 0x01) : (mode[kRuleByte] & ~0x01));
     mode[kPlayerCountByte] = static_cast<uint8_t>((mode[kPlayerCountByte] & ~0x1C) | ((fighters << 2) & 0x1C));
 }
 
@@ -466,6 +477,10 @@ inline void FillPartner(uint8_t* mode, int index, const Config& config, int figh
         if (controller == player[kController]) controller = player[kController] == 2 ? 1 : 2;
         partner[kController] = static_cast<uint8_t>(controller);
         if (config.nameTag >= 0) partner[kNameTag] = static_cast<uint8_t>(config.nameTag);
+        if (config.profile > 0) {  // the game shows a tag only for a player with a profile (see ApplyPartnerTag)
+            partner[kProfile] = static_cast<uint8_t>(config.profile);
+            partner[kProfileFlags] = static_cast<uint8_t>(config.profileFlags);
+        }
     } else {
         partner[kController] = 0;
         partner[kNameTag] = 0;
@@ -497,6 +512,7 @@ int Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, 
     // A team stage's enemy slots are still empty: keep them as the game set them up, one slot further on.
     std::vector<std::array<uint8_t, kSlotSize>> enemies;
     std::vector<int> from;
+    bool finalStage = false;
     if (plan.teamStage) {
         const int team = corps[kCorpsCharacter];
         const int fighter = TeamFighter(team, Slot(mode, 0)[kCharacter], plan.fighter, plan.fighters());
@@ -507,6 +523,7 @@ int Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, 
         for (int i = 1; i <= plan.enemies; ++i) from.push_back(i);
     } else {
         from = EnemySlots(mode);
+        finalStage = static_cast<int>(from.size()) == kMaxEnemies;  // three opponents: Stage 11, before Master Hand
         // The fifth fighter (the last enemy here) should not need the extra memory areas.
         if (static_cast<int>(from.size()) == kMaxEnemies) {
             std::stable_partition(from.begin(), from.end(),
@@ -519,6 +536,27 @@ int Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, 
         enemies.push_back(copy);
     }
     int changed = -1;  // index into enemies
+    // Stage 11: the fifth fighter (the last enemy, in the extra heap) is never another copy of the very fighter that
+    // player 1 or the partner plays (two Ikes hung the stage). It plays another fighter of the match instead, one
+    // whose code is loaded already, so the three enemies all stay.
+    bool swapped = false;
+    if (!plan.teamStage && static_cast<int>(enemies.size()) == kMaxEnemies) {
+        auto& last = enemies.back();
+        const int kind = last[kCharacter];
+        if (kind == Slot(mode, 0)[kCharacter] || kind == plan.fighter) {
+            std::vector<int> candidates = {plan.fighter, Slot(mode, 0)[kCharacter]};
+            for (size_t i = 0; i + 1 < enemies.size(); ++i) candidates.push_back(enemies[i][kCharacter]);
+            for (const int candidate : candidates) {
+                if (candidate != kind && candidate != Slot(mode, 0)[kCharacter] && candidate != plan.fighter && !NeedsSubHeaps(candidate)) {
+                    last[kCharacter] = static_cast<uint8_t>(candidate);
+                    last[kColor] = 0;
+                    last[kColorFile] = 0;
+                    swapped = true;
+                    break;
+                }
+            }
+        }
+    }
     if (!plan.teamStage && static_cast<int>(enemies.size()) == kMaxEnemies) {
         const int player = Slot(mode, 0)[kCharacter];
         std::vector<int> kinds = {player, plan.fighter};
@@ -536,6 +574,7 @@ int Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, 
             }
         }
     }
+    if (swapped && changed < 0) changed = kMaxEnemies - 1;
     for (int i = 1; i < kMaxFighters; ++i) resetSlot(i);
 
     FillPartner(mode, kPartnerSlot, config, plan.fighter);
@@ -546,13 +585,16 @@ int Join(uint8_t* mode, uint8_t* corps, const Config& config, const Plan& plan, 
         std::memcpy(slot, copy.data(), kSlotSize);
         PlaceEnemy(slot, index);
         if (!plan.teamStage) {
+            // Every non-team stage keeps the game's single enemy team (Stage 11 with a CPU ally included: nobody hits
+            // a teammate). Stage 11 with two humans is free for all through Team Attack (SetCoopRules below).
             slot[kTeam] = kEnemyTeam;
             slot[kFlags1C] &= static_cast<uint8_t>(~0x20);
         }
         ++index;
     }
     if (plan.teamStage) corps[kCorpsFirstSlot] = 2;
-    SetCoopRules(mode, index);
+    // Stage 11 with two humans: Team Attack on, so they hit each other and the enemies hit each other.
+    SetCoopRules(mode, index, finalStage && config.human);
     return changed < 0 ? -1 : 2 + changed;
 }
 
@@ -914,6 +956,7 @@ struct Match {
     bool active = false;   // the partner is in it
     bool boss = false;
     bool targets = false;  // Break the Targets, with a second human
+    bool human = false;    // the partner is a second human (shared stocks are for two humans only)
     bool teamStage = false;
     int fighters = 0;      // on screen at once
     int partnerSlot = kPartnerSlot;

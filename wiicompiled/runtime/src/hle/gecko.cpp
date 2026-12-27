@@ -317,8 +317,13 @@ std::string BuildIdentity() {
         const std::vector<uint8_t> codes((std::istreambuf_iterator<char>(in)), {});
         char hash[24];
         std::snprintf(hash, sizeof(hash), " %016llx", static_cast<unsigned long long>(XXH3_64bits(codes.data(), codes.size())));
+        // A mod reads the SD card, so a player with one and a player without play different games.
+        std::error_code sdError;
+        const std::filesystem::path userData = RuntimeConfigFile::ApplicationDataDirectory();
+        const bool sdCard = !RuntimeConfigFile::ModsVanilla() && (std::filesystem::is_directory(userData / "SD", sdError) ||
+                                                                 std::filesystem::exists(userData / "sd.raw", sdError));
         return std::string(reinterpret_cast<const char*>(codesPath->parent_path().filename().u8string().c_str())).substr(0, 25) + hash +
-               ClassicCoopTag();
+               (sdCard ? " sd1" : " sd0") + ClassicCoopTag();
     }();
     return identity;
 }

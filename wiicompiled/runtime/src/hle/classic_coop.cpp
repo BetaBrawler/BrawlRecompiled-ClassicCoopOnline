@@ -35,7 +35,14 @@
 //     others have hitboxes, for that defence.
 //   IfPlayer's setup (main.dol 0x800E08A0): the damage panel colors.
 //   The boss stage's rebirth operator (sora_melee 0x80950184): the partner's KOs don't use up player 1's reserve of
-//     lives, so only player 1 running out ends the fight.
+//     lives, so only player 1 running out ends the fight. Shared stocks: whoever loses the last life takes one from
+//     the other if that one has two or more.
+//   ftManager::setDead (sora_melee 0x80816018): the same sharing on every other stage, as the KO takes the life.
+//   The share-stock update (sora_melee 0x809583EC): the Team VS routine that gives a player out of lives one of a
+//     teammate's when Start is pressed, switched on for Classic Mode (it is off for every mode but a few VS ones).
+//   The match-end results (0x80955808) also give player 1 one life when the stage ends with none (the partner won it).
+//   New hooks need a full translation (build without -SkipTranslate): the translated callers only reach a native
+//     function the translator has been told about.
 //   ftSlotManager's createSlot (sora_melee 0x8082C050): gives the fighter without memory of its own an extra heap.
 //   Kirby's copy pool assignment and loading (sora_melee 0x808299AC, 0x8082A0AC): a fourth pool, at the top of the
 //     extra memory, for a Kirby with four other players.
@@ -104,6 +111,8 @@ extern "C" void func_806850F8(CpuContext* ctx);  // character select: which cont
 extern "C" void func_80685684(CpuContext* ctx);  // character select: creates a panel (task, index, ...), translated
 extern "C" void func_806846E0(CpuContext* ctx);  // character select: saves the panels' choices (task), translated
 extern "C" void func_8002AE48(CpuContext* ctx);  // gfPadSystem::getSysPadStatus(this, port, status)
+extern "C" void func_809583EC(CpuContext* ctx);  // the share-stock update (this), translated
+extern "C" void func_80816018(CpuContext* ctx);  // ftManager::setDead(this, entry id, ...), translated
 extern "C" void func_80950184(CpuContext* ctx);  // the boss stage's rebirth operator update(this), translated
 extern "C" void func_800259A4(CpuContext* ctx);  // gfMemoryPool::create(memory, size, name)
 extern "C" void func_800262FC(CpuContext* ctx);  // sets up a pool's allocator (pool, heap type, 0)
@@ -232,6 +241,10 @@ constexpr uint32_t kFtSlotSubHeapIds[] = {0x490u, 0x4A4u, 0x4B8u, 0x4CCu};
 // What the last stage setup did, for the other hooks.
 static Match g_match;
 static uint8_t g_partner[kSlotSize] = {};  // as joined, for a Continue on a team stage
+static bool g_borrowedByKo = false;  // SetDead gave a life for the KO in progress (the rebirth update must not as well)
+static bool g_playerOut = false;     // at the last update of the match, player 1 had no lives and the partner had some
+static int g_lastOwnLeft = -2, g_lastPartnerLeft = -2;
+static void ApplySafetyStock(uint8_t* mode);
 static int g_partnerStocks = 0;            // the partner's lives in this run; 0: a new run, as many as player 1
 static int g_partnerHudColor = kHudBlue;
 static uint32_t g_addedLoaders = 0;
@@ -248,6 +261,8 @@ static bool g_openHuman = false;    // online: panel 2 opens as a human on the s
 static bool g_wasOnline = false;
 static uint32_t g_lastNetFrame = 0;
 static bool g_gameBanner = false;   // the game's own check is ready (it shows the banner and handles Start)
+static uint32_t g_bannerSound = 0;     // the frame the banner's sound last played
+constexpr uint32_t kBannerSoundFrames = 90;
 static bool g_bannerOurs = false;   // the banner was shown by ReadyOverride
 static bool g_unplaced = false;     // the panel was saved without a fighter
 
@@ -764,6 +779,30 @@ static void ClearExtraSlots(CpuContext* ctx) {
 }
 
 // Gives the partner a costume no other fighter of the same character wears, and remembers the match.
+// A human partner's name tag in battle. The game copies the tag's text (12 bytes at the tag's record + 0xE0 in the
+// global record) into the slot at +0x0C, and takes the show-tag bit (slot[0x1B] & 0x40) from the record's byte 0xEC;
+// it does that for the slots its own setup fills, and the partner's was filled here.
+static void ApplyPartnerTag(uint8_t* mode, int slotIndex, const Config& config) {
+    if (!config.human || config.nameTag < 0 || config.nameTag >= kNoNameTag) return;
+    if (!Memory::Contains(kGameGlobalPointer, 4)) return;
+    const uint32_t global = Memory::Read32(kGameGlobalPointer);
+    if (global == 0 || !Memory::Contains(global + 0x28, 4)) return;
+    const uint32_t table = Memory::Read32(global + 0x28);
+    const uint32_t record = table + static_cast<uint32_t>(config.nameTag) * 0x124u;
+    if (table == 0 || !Memory::Contains(record, 0xF0)) return;
+    uint8_t* slot = Slot(mode, slotIndex);
+    if (Memory::Read16(record + 0xE0) == 0) {
+        slot[0x1B] &= static_cast<uint8_t>(~0x40);
+        RT_LOGF(RT_TAG_HLE, "classic co-op: partner name tag %d has no text\n", config.nameTag);
+        return;
+    }
+    std::memcpy(slot + kNameTagText, Memory::GetPointer(record + 0xE0, 12), 12);
+    slot[kNameTag] = static_cast<uint8_t>(config.nameTag);
+    slot[0x1B] = static_cast<uint8_t>((slot[0x1B] & ~0x40) | (Memory::Read8(record + 0xEC) == 1 ? 0x40 : 0));
+    RT_LOGF(RT_TAG_HLE, "classic co-op: partner name tag %d in slot %d (profile %u, flags 0x%02X, shown %d)\n", config.nameTag,
+            slotIndex, static_cast<unsigned>(slot[kProfile]), static_cast<unsigned>(slot[kProfileFlags]), (slot[0x1B] & 0x40) != 0);
+}
+
 static void Remember(CpuContext* ctx, uint8_t* mode, const Config& config, const Plan& plan, bool boss,
                      int changedSlot = -1, uint8_t* corps = nullptr, bool targets = false) {
     g_cpuLevel = config.cpuLevel;
@@ -792,11 +831,14 @@ static void Remember(CpuContext* ctx, uint8_t* mode, const Config& config, const
         const int waves = MoveWaveColors(mode, corps, partnerSlot, colorsOf);
         if (waves > 0) RT_LOGF(RT_TAG_HLE, "classic co-op: %d team member(s) recolored to keep the partner's color\n", waves);
     }
+    ApplyPartnerTag(mode, partnerSlot, config);
+    ApplySafetyStock(mode);
     g_partnerStocks = partner[kStock];
 
     g_match.active = true;
     g_match.boss = boss;
     g_match.targets = targets;
+    g_match.human = config.human;
     g_match.teamStage = plan.teamStage;
     g_match.fighters = boss || targets ? 2 : plan.fighters();
     g_match.partnerSlot = partnerSlot;
@@ -880,7 +922,7 @@ static void AddPartner(CpuContext* ctx) {
     }
     if (changedSlot >= 0) {
         RT_LOGF(RT_TAG_HLE,
-                "classic co-op: five fighter families: enemy in player %d's place now plays 0x%02X, partner keeps 0x%02X\n",
+                "classic co-op: fifth fighter changed: enemy in player %d's place now plays 0x%02X, partner keeps 0x%02X\n",
                 changedSlot + 1, Slot(mode, changedSlot)[kCharacter], plan.fighter);
     }
     Remember(ctx, mode, config, plan, false, changedSlot, corps);
@@ -1088,26 +1130,189 @@ static void UpdateRebirth(CpuContext* ctx) {
     const uint32_t player = mode != nullptr && g_match.boss && Memory::Contains(rebirth, kRebirthBytes)
                                 ? ReadPointer(rebirth + kRebirthPlayer, kRebirthPlayerSlot + 4)
                                 : 0;
-    const uint32_t adventure =
-        player != 0 && Memory::Read32(player + kRebirthPlayerSlot) == static_cast<uint32_t>(g_match.partnerSlot)
-            ? GameGlobalMember(kGlobalAdventure, kAdventureReserve + 1)
-            : 0;
+    const uint32_t adventure = player != 0 ? GameGlobalMember(kGlobalAdventure, kAdventureReserve + 1) : 0;
     if (adventure == 0) {
         func_80950184(ctx);
         return;
     }
     uint8_t* state = Memory::GetPointer(rebirth + kRebirthState, 1);
-    const int lives = static_cast<int8_t>(Slot(mode, g_match.partnerSlot)[kStock]);
+    uint8_t* reserve = Memory::GetPointer(adventure + kAdventureReserve, 1);
+    // The partner's life count is the match slot's; player 1's is the reserve of spare lives plus the one it is on.
+    uint8_t* partnerStock = const_cast<uint8_t*>(Slot(mode, g_match.partnerSlot)) + kStock;
+    if (Memory::Read32(player + kRebirthPlayerSlot) != static_cast<uint32_t>(g_match.partnerSlot)) {
+        // Player 1's: out of spare lives, and the partner has two or more: it gives one, which this update takes as
+        // the spare life (the same as the last of them, which is also what a fighter coming back with one left does).
+        // Two humans only (a CPU ally gives nothing: player 1 out of lives ends the fight). The game takes the KO and
+        // decides in one call of this update when player 1 has no spare life left, so the loan has to be there
+        // before: player 1 always has a spare life while the partner has two or more.
+        if (g_match.human && static_cast<int8_t>(*reserve) <= 0 && static_cast<int8_t>(*partnerStock) >= 2) {
+            --*partnerStock;
+            *reserve = 1;
+            RT_LOGF(RT_TAG_HLE, "classic co-op: shared stock: player 1 took one from the partner (%d left)\n",
+                    static_cast<int8_t>(*partnerStock));
+        }
+        func_80950184(ctx);
+        return;
+    }
+    const int lives = static_cast<int8_t>(*partnerStock);
     if (*state == 1) {
         RT_LOGF(RT_TAG_HLE, "classic co-op: partner KO'd, %d lives left, P1's reserve stays %d\n", lives,
-                static_cast<int8_t>(*Memory::GetPointer(adventure + kAdventureReserve, 1)));
+                static_cast<int8_t>(*reserve));
     }
-    if (lives <= 0 && *state >= 1 && *state <= 3) *state = 0;  // out: stays KO'd
-    uint8_t* reserve = Memory::GetPointer(adventure + kAdventureReserve, 1);
+    // Out of lives, with player 1 on two or more: one of its spare lives is the partner's one.
+    if (lives <= 0 && *state == 1 && static_cast<int8_t>(*reserve) >= 1) {
+        --*reserve;
+        *partnerStock = 1;
+        RT_LOGF(RT_TAG_HLE, "classic co-op: shared stock: the partner took one from player 1 (%d spare left)\n",
+                static_cast<int8_t>(*reserve));
+    } else if (lives <= 0 && *state >= 1 && *state <= 3) {
+        *state = 0;  // out: stays KO'd
+    }
     const uint8_t kept = *reserve;
     *reserve = 0;
     func_80950184(ctx);
     *reserve = kept;
+}
+
+// Shared stocks on a stage with the stock rule on. The game takes the life in ftManager::setDead: the count of the
+// owner of the entry that died goes down by one, and at zero that fighter is out. A player on the last life who dies
+// while the other has two or more is given one of theirs first, so the count the game lowers is 2 and the player
+// comes back with 1. Only guest memory is read, so both devices make the same call on the same frame.
+constexpr uint32_t kFtManagerEntries = 0x154u;    // ftEntryManager *
+constexpr uint32_t kFtManagerStockRule = 0x6Au;   // byte: the rule counts stocks
+constexpr uint32_t kFtManagerNoStockLoss = 0x6Du; // byte: another rule takes the KO (the lives are not lowered here)
+constexpr uint32_t kFtEntrySize = 0x244u;
+constexpr uint32_t kFtEntryOwner = 0x28u;         // ftOwner *
+constexpr uint32_t kFtEntryLeader = 0x50u;        // entry id the life comes from (-1: its own)
+constexpr uint32_t kFtOwnerWritable = 0x0Au;      // byte: 1 when the count may be written
+constexpr uint32_t kFtOwnerStock = 0x34u;         // int32 in what the ftOwner points to; -1: infinite
+
+static uint32_t EntryOf(uint32_t manager, uint32_t id) {
+    const uint32_t entryManager = ReadPointer(manager + kFtManagerEntries, 4);
+    id &= 0xFFu;  // the game's ids carry a counter above the index (0x00410001: entry 1)
+    if (entryManager == 0) return 0;
+    const uint32_t entries = ReadPointer(entryManager, (id + 1) * kFtEntrySize);
+    return entries == 0 ? 0 : entries + id * kFtEntrySize;
+}
+
+// The address of the life count of entry `id`'s owner, 0 if it cannot be changed.
+static uint32_t StockOf(uint32_t manager, uint32_t id) {
+    const uint32_t entry = EntryOf(manager, id);
+    if (entry == 0 || !Memory::Contains(entry, kFtEntryOwner + 4)) return 0;
+    const uint32_t owner = Memory::Read32(entry + kFtEntryOwner);
+    if (owner == 0 || !Memory::Contains(owner, kFtOwnerWritable + 1) || *Memory::GetPointer(owner + kFtOwnerWritable, 1) != 1) return 0;
+    const uint32_t data = ReadPointer(owner, kFtOwnerStock + 4);
+    return data == 0 ? 0 : data + kFtOwnerStock;
+}
+
+static uint32_t EntryIdOfPlayer(CpuContext* ctx, uint32_t manager, int player) {
+    ctx->gpr[3] = manager;
+    ctx->gpr[4] = static_cast<uint32_t>(player);
+    func_80815C40(ctx);
+    return ctx->gpr[3];
+}
+
+static void SetDead(CpuContext* ctx) {
+    const CpuContext saved = *ctx;
+    const uint32_t manager = saved.gpr[3];
+    const uint32_t id = saved.gpr[4];
+    if (OurMatch() != nullptr && !g_match.targets && Memory::Contains(manager, kFtManagerNoStockLoss + 1) &&
+        *Memory::GetPointer(manager + kFtManagerStockRule, 1) == 1 && *Memory::GetPointer(manager + kFtManagerNoStockLoss, 1) == 0) {
+        // The life comes from the entry's leader when it has one (a second body of the same player).
+        const uint32_t entry = EntryOf(manager, id);
+        uint32_t dying = id;
+        if (entry != 0 && Memory::Contains(entry, kFtEntryLeader + 4)) {
+            const uint32_t leader = Memory::Read32(entry + kFtEntryLeader);
+            if (leader != 0xFFFFFFFFu) dying = leader;
+        }
+        const uint32_t one = EntryIdOfPlayer(ctx, manager, 0);
+        const uint32_t two = EntryIdOfPlayer(ctx, manager, g_match.partnerSlot);
+        *ctx = saved;
+        if (one != 0xFFFFFFFFu && two != 0xFFFFFFFFu && one != two && (dying == one || dying == two)) {
+            const uint32_t mine = StockOf(manager, dying);
+            const uint32_t theirs = StockOf(manager, dying == one ? two : one);
+            RT_LOGF(RT_TAG_HLE, "classic co-op: KO: %s, lives %d, the other's %d\n", dying == one ? "player 1" : "the partner",
+                    mine != 0 ? static_cast<int32_t>(Memory::Read32(mine)) : -99,
+                    theirs != 0 ? static_cast<int32_t>(Memory::Read32(theirs)) : -99);
+            if (g_match.human && mine != 0 && theirs != 0 && Memory::Read32(mine) == 1 && static_cast<int32_t>(Memory::Read32(theirs)) >= 2) {
+                Memory::Write32(theirs, Memory::Read32(theirs) - 1);
+                Memory::Write32(mine, 2);  // the KO below lowers it to 1
+                g_borrowedByKo = true;
+                RT_LOGF(RT_TAG_HLE, "classic co-op: shared stock: %s took one from %s (%u left)\n", dying == one ? "player 1" : "the partner",
+                        dying == one ? "the partner" : "player 1", Memory::Read32(theirs));
+            }
+        }
+    }
+    *ctx = saved;
+    func_80816018(ctx);
+}
+
+// Team VS lets a player who is out of lives press Start to take one from a teammate with two or more: sora_melee
+// 0x809583EC runs every frame, starts by choosing (from the game mode byte, the stock rule and a flag) whether the
+// match has the feature, and keeps that in the rule's byte 0x248. Classic Mode is not in its list. Player 1 and the
+// partner are on one team (FillPartner), which is what the routine's search for a donor needs, so it is enough to
+// switch it on for them. The rest (the donor's life, the player's return, the sound) is the game's own.
+constexpr uint32_t kRuleShareOn = 0x248u;
+constexpr uint32_t kRuleShareState = 0x250u;
+constexpr uint32_t kRuleShareWaiting = 0xC74u;
+
+static void ShareUpdate(CpuContext* ctx) {
+    const uint32_t rule = ctx->gpr[3];
+    const uint8_t* mode = OurMatch();
+    const bool ours = mode != nullptr && g_match.human && !g_match.targets && Memory::Contains(rule, kRuleShareState + 4);
+    func_809583EC(ctx);
+    if (!ours || Memory::Read32(rule + kRuleShareState) != kRuleShareWaiting) return;
+    uint8_t* on = Memory::GetPointer(rule + kRuleShareOn, 1);
+    const bool stockRule = ((mode[9] >> 5) & 7) == 1;  // the game's own test (rlwinm 27, 29..31): the rule field
+    static uint32_t lastLogged = 0;
+    if (*on == 0 && stockRule) {
+        *on = 1;
+        RT_LOGF(RT_TAG_HLE, "classic co-op: Start shares a life: on (game mode 0x%02X)\n", g_match.gameMode);
+    } else if (*on == 0 && g_frames - lastLogged > 600) {
+        lastLogged = g_frames;
+        RT_LOGF(RT_TAG_HLE, "classic co-op: Start shares a life: off, the stock rule is not on (mode byte 9 = 0x%02X)\n", mode[9]);
+    }
+}
+
+// The stage is won with player 1 out of lives (the partner finished it): player 1 starts the next with one. Run after
+// the game has written the results; the record of player 1 is the first, as for the partner in KeepPartnerStocks.
+// Called every frame by the match rule's update: only notes how the stage stands (the grant is made when the next one
+// is set up, GrantSafetyStock), because the results' lives are also what the Start button's share reads.
+static void GrantSafetyStock(uint32_t rule) {
+    const uint8_t* mode = OurMatch();
+    if (mode == nullptr || g_match.targets || g_match.boss || !Memory::Contains(rule + 0xCC, 4)) return;
+    const uint32_t records = Memory::Read32(rule + 0xCC);
+    const uint8_t* player = Slot(mode, 0);
+    const uint8_t* partner = Slot(mode, g_match.partnerSlot);
+    const int one = player[kPlayerNumber];
+    const int two = partner[kPlayerNumber];
+    if (one >= kResultPlayers || two >= kResultPlayers) return;
+    const uint32_t first = records + kResultFirst + static_cast<uint32_t>(one) * kResultBytes;
+    const uint32_t second = records + kResultFirst + static_cast<uint32_t>(two) * kResultBytes;
+    if (!Memory::Contains(first, kResultStocks + 1) || !Memory::Contains(second, kResultStocks + 1)) return;
+    const uint8_t* oneRecord = Memory::GetPointer(first, kResultStocks + 1);
+    const uint8_t* twoRecord = Memory::GetPointer(second, kResultStocks + 1);
+    if (oneRecord[kResultState] == kStateNone) return;
+    const int ownLeft = static_cast<int8_t>(oneRecord[kResultStocks]);
+    const int partnerLeft = static_cast<int8_t>(twoRecord[kResultStocks]);
+    if (ownLeft != g_lastOwnLeft || partnerLeft != g_lastPartnerLeft) {
+        g_lastOwnLeft = ownLeft;
+        g_lastPartnerLeft = partnerLeft;
+        RT_LOGF(RT_TAG_HLE, "classic co-op: lives now: player 1 has %d, the partner %d\n", ownLeft, partnerLeft);
+    }
+    g_playerOut = g_match.human && ownLeft == 0 && partnerLeft > 0;
+}
+
+// A stage is being set up: player 1 left the last one with no lives while the partner had some, so starts this one with 1.
+static void ApplySafetyStock(uint8_t* mode) {
+    if (!g_playerOut) return;
+    g_playerOut = false;
+    g_lastOwnLeft = g_lastPartnerLeft = -2;
+    uint8_t* player = Slot(mode, 0);
+    if (static_cast<int8_t>(player[kStock]) < 1) {
+        player[kStock] = 1;
+        RT_LOGF(RT_TAG_HLE, "classic co-op: safety stock: player 1 starts this stage with 1 life\n");
+    }
 }
 
 // The player whose fighter the current match has no memory for: the fifth on a stage, the partner against the
@@ -1579,10 +1784,15 @@ static void ReadyOverride(CpuContext* ctx, uint32_t task) {
     if (Memory::Read32(task + kSelTaskBanner) == 0) {
         Call(ctx, func_8069186C, task, 1);
         *ctx = saved;
-        PlaySound(ctx, 0x1EEC);
-        *ctx = saved;
+        // The game's own check takes the banner down on every frame it is not ready by its own rules, so this runs
+        // again at once; the sound and the log line are for the banner's appearing, not for each frame.
+        if (!g_bannerOurs && g_frames - g_bannerSound >= kBannerSoundFrames) {
+            PlaySound(ctx, 0x1EEC);
+            *ctx = saved;
+            g_bannerSound = g_frames;
+            RT_LOGF(RT_TAG_HLE, "classic co-op: ready check: banner shown\n");
+        }
         g_bannerOurs = true;
-        RT_LOGF(RT_TAG_HLE, "classic co-op: ready check: banner shown\n");
     }
     if (g_gameBanner) return;  // the game's own check is ready and handles Start itself
     const uint32_t panels = Memory::Read32(task + kSelTaskPanels);
@@ -1832,6 +2042,8 @@ static void SceneProcess(CpuContext* ctx) {
         g_twoPanels = g_cpuPanel = g_defaultToken = false;
         g_gameBanner = g_bannerOurs = g_unplaced = false;
         g_partnerStocks = 0;
+        g_playerOut = false;
+        g_lastOwnLeft = g_lastPartnerLeft = -2;
         g_openHuman = false;
         g_badgeSeen = 0;
         g_onsets = OnsetTable{};
@@ -1901,6 +2113,7 @@ extern "C" void ClassicCoop_MatchEnd(CpuContext* ctx) {
     const uint32_t rule = ctx->gpr[3];
     func_80955808(ctx);
     const CpuContext saved = *ctx;
+    ClassicCoop::GrantSafetyStock(rule);
     ClassicCoop::KeepPartnerStocks(rule);
     *ctx = saved;
 }
@@ -1972,6 +2185,16 @@ extern "C" void ClassicCoop_UpdateRebirth(CpuContext* ctx) {
     ClassicCoop::UpdateRebirth(ctx);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80950184, ClassicCoop_UpdateRebirth, "ClassicCoop_UpdateRebirth");
+
+extern "C" void ClassicCoop_ShareUpdate(CpuContext* ctx) {
+    ClassicCoop::ShareUpdate(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x809583EC, ClassicCoop_ShareUpdate, "ClassicCoop_ShareUpdate");
+
+extern "C" void ClassicCoop_SetDead(CpuContext* ctx) {
+    ClassicCoop::SetDead(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80816018, ClassicCoop_SetDead, "ClassicCoop_SetDead");
 
 extern "C" void ClassicCoop_StageCamera(CpuContext* ctx) {
     ClassicCoop::StageCamera(ctx);
